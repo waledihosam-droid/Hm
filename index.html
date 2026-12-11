@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HM">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>HM — اختبار التثبيت</title>
+<style>
+  :root { --gold:#d4af37; --bg:#0a0a0a; --card:#161616; --ok:#4ade80; --bad:#f87171; --mut:#9a9a9a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:#f2f2f2; font-family:-apple-system,"SF Arabic","Segoe UI",Tahoma,sans-serif;
+         padding:max(20px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom)); line-height:1.6; }
+  h1 { color:var(--gold); text-align:center; margin:8px 0 2px; letter-spacing:2px; }
+  .sub { text-align:center; color:var(--mut); margin-bottom:18px; font-size:14px; }
+  .card { background:var(--card); border:1px solid #2a2a2a; border-radius:14px; padding:12px 14px; margin:10px 0; }
+  .row { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; }
+  .row b { color:var(--gold); font-weight:600; }
+  .v { text-align:left; direction:ltr; font-weight:600; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .mut { color:var(--mut); font-size:13px; }
+  button { width:100%; margin-top:10px; padding:14px; border-radius:12px; border:1px solid var(--gold); background:transparent;
+           color:var(--gold); font-size:16px; font-weight:600; }
+  button:active { background:#2a2208; }
+</style>
+</head>
+<body>
+<h1>HM</h1>
+<div class="sub">اختبار التثبيت والتخزين على هاتفك</div>
+<div id="out"></div>
+<button id="inc">سجّل ملاحظة تجريبية في قاعدة البيانات</button>
+<div class="card mut" id="hint"></div>
+<script>
+const out = document.getElementById('out');
+const rows = {};
+function show(id, label, value, cls, note) {
+  let el = rows[id];
+  if (!el) { el = rows[id] = document.createElement('div'); el.className = 'card'; out.appendChild(el); }
+  el.innerHTML = '<div class="row"><b>' + label + '</b><span class="v ' + (cls || '') + '">' + value + '</span></div>' + (note ? '<div class="mut">' + note + '</div>' : '');
+}
+const DB = 'hm-smoke', STORE = 'kv';
+function open() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+const tx = (db, mode, fn) => new Promise((res, rej) => {
+  const t = db.transaction(STORE, mode); const s = t.objectStore(STORE); const q = fn(s);
+  t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error);
+});
+(async () => {
+  const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  show('mode', 'يعمل كتطبيق مثبَّت', standalone ? 'نعم ✓' : 'لا — افتح من الشاشة الرئيسية', standalone ? 'ok' : 'bad',
+       standalone ? '' : 'أنت الآن داخل Safari. اضغط مشاركة ثم «إضافة إلى الشاشة الرئيسية» وافتحه من أيقونته.');
+  show('https', 'اتصال آمن (HTTPS)', location.protocol === 'https:' ? 'نعم ✓' : 'لا', location.protocol === 'https:' ? 'ok' : 'bad');
+  try {
+    const reg = await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    show('sw', 'العمل بدون إنترنت', 'جاهز ✓', 'ok', 'جرّب لاحقاً: وضع الطيران ثم افتح التطبيق.');
+  } catch (e) { show('sw', 'العمل بدون إنترنت', 'غير جاهز', 'bad', String(e)); }
+  try {
+    const db = await open();
+    let first = await tx(db, 'readonly', (s) => s.get('first'));
+    if (!first) { first = new Date().toISOString(); await tx(db, 'readwrite', (s) => s.put(first, 'first')); }
+    let n = (await tx(db, 'readonly', (s) => s.get('opens'))) || 0;
+    n++; await tx(db, 'readwrite', (s) => s.put(n, 'opens'));
+    const notes = (await tx(db, 'readonly', (s) => s.get('notes'))) || [];
+    show('db', 'قاعدة البيانات المحلية', 'تعمل ✓', 'ok', 'مرات الفتح: ' + n + '<br>أول فتح: ' + first.slice(0, 16).replace('T', ' ') + ' UTC<br>ملاحظات محفوظة: ' + notes.length);
+    window.__db = db;
+  } catch (e) { show('db', 'قاعدة البيانات المحلية', 'فشلت', 'bad', String(e)); }
+  try {
+    if (navigator.storage && navigator.storage.persist) {
+      const already = await navigator.storage.persisted();
+      const granted = already || await navigator.storage.persist();
+      show('persist', 'تخزين دائم', granted ? 'مضمون ✓' : 'غير مضمون', granted ? 'ok' : 'bad', granted ? '' : 'سنعتمد على النسخ الاحتياطي الدوري.');
+    } else show('persist', 'تخزين دائم', 'غير مدعوم', 'bad');
+    if (navigator.storage && navigator.storage.estimate) {
+      const e = await navigator.storage.estimate();
+      show('quota', 'المساحة المتاحة', Math.round((e.quota || 0) / 1048576) + ' MB', 'ok');
+    }
+  } catch (e) { show('persist', 'تخزين دائم', 'خطأ', 'bad', String(e)); }
+  const net = () => show('net', 'الإنترنت الآن', navigator.onLine ? 'متصل' : 'غير متصل', navigator.onLine ? '' : 'ok');
+  net(); addEventListener('online', net); addEventListener('offline', net);
+})();
+document.getElementById('inc').onclick = async () => {
+  const db = window.__db; if (!db) return;
+  const notes = (await tx(db, 'readonly', (s) => s.get('notes'))) || [];
+  notes.push(new Date().toISOString()); await tx(db, 'readwrite', (s) => s.put(notes, 'notes'));
+  location.reload();
+};
+document.getElementById('hint').textContent = 'هذه صفحة اختبار فقط، لا تحتوي على بيانات محاسبية.';
+</script>
+</body>
+</html>
