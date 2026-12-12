@@ -1,5 +1,5 @@
-// HM service worker — build 5ed1fbc6c7
-const CACHE = 'hm-app-5ed1fbc6c7';
+// HM service worker — build 2250c8dc0b
+const CACHE = 'hm-app-2250c8dc0b';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {

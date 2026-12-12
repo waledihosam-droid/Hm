@@ -515,7 +515,7 @@ const KIND_LABEL = {
   return_sale: 'مرتجع مبيعات', return_purchase: 'مرتجع مشتريات', receipt: 'سند قبض', disbursement: 'سند دفع',
   expense: 'مصروف', transfer: 'تحويل', stock_adjust: 'جرد / تسوية', salary_accrual: 'استحقاق راتب', advance: 'سلفة',
   salary_payment: 'دفع مستحقات', commission: 'عمولة', repair_deposit: 'عربون صيانة',
-  repair_deposit_refund: 'استرداد عربون', repair_delivery: 'تسليم صيانة',
+  repair_deposit_refund: 'استرداد عربون', repair_delivery: 'صيانة',
 };
 
 const STATUS_LABEL = { received: 'تم الاستلام', in_progress: 'قيد العمل', ready: 'جاهز للتسليم', delivered: 'مُسلَّم', cancelled: 'ملغى' };
@@ -1488,9 +1488,25 @@ class Books {
     };
   }
 
+  /** صيانة سريعة: نوع العطل + المبلغ فقط. أمر صيانة يُنشأ ويُسلَّم ويُقبض في عملية واحدة ذرية. */
+  quickRepair(i, opKey) {
+    return this._atomic(() => {
+      const dup = this._seen(opKey);
+      if (dup) return { doc: dup, duplicate: true, warnings: [] };
+      const fault = String((i && i.fault) || '').trim();
+      if (!fault) fail('BAD_NAME', 'نوع العطل مطلوب');
+      const fee = posInt(i.fee, 'مبلغ الصيانة');
+      const date = i.date || this._today();
+      const job = this.createRepair({ customerName: 'زبون', device: '—', fault, fee, date }, opKey + ':job').item;
+      this._set(job, 'quick', true);
+      return this.deliverRepair({ repairId: job.id, fee, date, payments: [{ accountId: i.accountId, amount: fee }] }, opKey);
+    });
+  }
+
   _v_repair_delivery(doc) {
     const job = this.s.repairs[doc.repairId];
-    this._set(job, 'status', 'ready');
+    // الصيانة السريعة لا تعود "أمراً مفتوحاً" بعد الإلغاء: تُغلق
+    this._set(job, 'status', job.quick ? 'cancelled' : 'ready');
     this._set(job, 'deliveryDocId', null);
     for (const id of doc.depositIds) this._set(this.s.docs[id], 'consumedBy', null);
   }
@@ -1802,7 +1818,7 @@ const app = {
   meta: {}, // lastBackupAt, ...
 };
 
-const ui = { salesSeg: 'inv', salesFilter: 'month', accSeg: 'customers', invSeg: 'items', cat: '', q: '', repFilter: 'open' };
+const ui = { salesSeg: 'inv', salesFilter: 'month', accSeg: 'customers', invSeg: 'items', cat: '', q: '', repFilter: 'today' };
 const S = () => app.books.s;
 const today = () => localDate(new Date());
 
@@ -3155,7 +3171,7 @@ function docWho(d) {
   if (d.empId) return empName(d.empId);
   if (d.kind === 'expense') return acctName(d.expenseAcct) + (d.memo ? ' — ' + d.memo : '');
   if (d.kind === 'transfer') return acctName(d.fromId) + ' ← ' + acctName(d.toId);
-  if (d.repairId && S().repairs[d.repairId]) return S().repairs[d.repairId].customerName;
+  if (d.repairId && S().repairs[d.repairId]) return S().repairs[d.repairId].quick ? S().repairs[d.repairId].fault : S().repairs[d.repairId].customerName;
   if (d.accountId) return acctName(d.accountId);
   return '';
 }
@@ -3420,7 +3436,9 @@ function otherBody(d) {
   if (d.advanceDeduction) add('خصم من السلف', money(d.advanceDeduction, { plain: true }));
   if (d.memo) add('البيان', d.memo);
   if (d.input.notes) add('ملاحظات', d.input.notes);
-  if (d.repairId && S().repairs[d.repairId]) add('أمر الصيانة', h('button.btn.sm.ghost', { onclick: () => go('repair', { id: d.repairId }) }, S().repairs[d.repairId].number + ' — ' + S().repairs[d.repairId].customerName));
+  const job = d.repairId && S().repairs[d.repairId];
+  if (job && job.quick) add('نوع العطل', job.fault);
+  else if (job) add('أمر الصيانة', job.number + ' — ' + job.customerName);
   if (d.kind === 'open_stock') d.lines.forEach((l) => add(l.name, `${l.qty} × ${fm(l.unitCost)}`));
   if (d.kind === 'stock_adjust') add('الصنف', (S().products[d.adjust.productId] || {}).name + ` (${d.adjust.dQty > 0 ? '+' : ''}${d.adjust.dQty})`);
   if (d.kind === 'return_sale' || d.kind === 'return_purchase') {
@@ -3430,7 +3448,11 @@ function otherBody(d) {
     add('إجمالي المرتجع', money(d.refund, { plain: true }));
     if (d.variance) add('فرق التسعير', money(d.variance));
   }
-  if (d.kind === 'repair_delivery') {
+  if (d.kind === 'repair_delivery' && job && job.quick) {
+    add('مبلغ الصيانة', money(d.fee, { plain: true }));
+    const pf = (d.input.payments || [])[0];
+    if (pf) add('دخل في', acctName(pf.accountId));
+  } else if (d.kind === 'repair_delivery') {
     add('الأجرة', money(d.fee, { plain: true })); add('تكلفة القطع', money(d.partsCost, { plain: true }));
     if (d.commission) add('عمولة الفني', money(d.commission, { plain: true }));
     if (d.deposit) add('عربون مخصوم', money(d.deposit, { plain: true }));
@@ -3852,8 +3874,8 @@ function buildReport(id, range) {
     case 'repairs': {
       const r = R.repairReport(s, { from, to });
       return { title: 'أرباح الصيانة', subtitle: sub,
-        columns: [{ label: 'الأمر', key: 'job', w: 3 }, { label: 'التاريخ', key: 'date', w: 1.8, type: 'date' }, { label: 'الأجرة', key: 'fee', w: 1.6, type: M }, { label: 'القطع', key: 'partsCost', w: 1.5, type: M }, { label: 'العمولة', key: 'commission', w: 1.5, type: M }, { label: 'الربح', key: 'profit', w: 1.6, type: M }],
-        rows: r.rows.map((x) => ({ ...x, job: (s.repairs[x.repairId] || {}).number + ' ' + ((s.repairs[x.repairId] || {}).customerName || '') })),
+        columns: [{ label: 'العطل / الأمر', key: 'job', w: 3 }, { label: 'التاريخ', key: 'date', w: 1.8, type: 'date' }, { label: 'الأجرة', key: 'fee', w: 1.6, type: M }, { label: 'القطع', key: 'partsCost', w: 1.5, type: M }, { label: 'العمولة', key: 'commission', w: 1.5, type: M }, { label: 'الربح', key: 'profit', w: 1.6, type: M }],
+        rows: r.rows.map((x) => ({ ...x, job: ((s.repairs[x.repairId] || {}).quick ? (s.repairs[x.repairId].fault) : (s.repairs[x.repairId] || {}).number + ' ' + ((s.repairs[x.repairId] || {}).customerName || '')) })),
         summary: [['إجمالي الأجور', r.fee], ['تكلفة القطع', r.partsCost], ['العمولات', r.commission], ['صافي ربح الصيانة', r.profit]] };
     }
     case 'trial': {
@@ -4333,16 +4355,16 @@ function barChart(rows, series, { height = 180 } = {}) {
 Object.defineProperties(__m, { "barChart": { get: () => barChart, enumerable: true } });
 };
 __defs["app/scr_sales.js"] = function(__m){
-// HM — تبويب المبيعات: الفواتير، وأوامر الصيانة (استلام ← عمل ← جاهز ← تسليم).
-const { h, icon, money, fm, STATUS_LABEL } = __req("app/dom.js");
-const { route, go, replace, app, S, act, toast, today, ui, confirmBox, sheet, render } = __req("app/app.js");
-const { openForm, field, selectEl, fundOptions, pickProduct, quickAddParty, plainMoney } = __req("app/forms.js");
-const { openDocForm } = __req("app/docforms.js");
+// HM — تبويب المبيعات: الفواتير، والصيانة (نوع العطل + المبلغ فقط).
+const { h, icon, money } = __req("app/dom.js");
+const { route, go, app, S, today, ui, render } = __req("app/app.js");
+const { openForm } = __req("app/forms.js");
 const { docRow, docsSorted } = __req("app/scr_docs.js");
 const { monthOf } = __req("js/core/util.js");
 
 const seg = (items, cur, set) => h('div.seg', items.map(([id, l]) => h('button', { class: cur === id ? 'on' : '', onclick: () => set(id) }, l)));
 const chips = (items, cur, set) => h('div.chips', items.map(([id, l]) => h('button.chip', { class: cur === id ? 'on' : '', onclick: () => set(id) }, l)));
+
 
 function invoicesView() {
   const t = today();
@@ -4369,133 +4391,53 @@ function invoicesView() {
     h('button.fab', { onclick: () => go('invoiceForm', { kind: 'sale' }) }, icon('plus', 20), 'فاتورة جديدة'));
 }
 
-function repairsView() {
-  const f = ui.repFilter;
-  let list = Object.values(S().repairs).sort((a, b) => (a.id < b.id ? 1 : -1));
-  if (f === 'open') list = list.filter((r) => ['received', 'in_progress', 'ready'].includes(r.status));
-  else if (f !== 'all') list = list.filter((r) => r.status === f);
-  return h('div',
-    chips([['open', 'المفتوحة'], ['received', 'مستلمة'], ['in_progress', 'قيد العمل'], ['ready', 'جاهزة'], ['delivered', 'مسلّمة'], ['all', 'الكل']], f, (v) => { ui.repFilter = v; render(); }),
-    h('div.list', ...(list.length ? list.map((r) => h('button.item', { onclick: () => go('repair', { id: r.id }) },
-      h('div.item-main', h('b', `${r.number} — ${r.customerName}`), h('small', `${r.device}${r.fault ? ' • ' + r.fault : ''}`)),
-      h('div.item-side', money(r.fee, { plain: true }), h('span.badge' + (r.status === 'ready' ? '.ok' : r.status === 'cancelled' ? '.bad' : '.gold'), STATUS_LABEL[r.status])))) : [h('div.empty', 'لا توجد أوامر صيانة')])),
-    h('button.fab', { onclick: () => repairForm() }, icon('plus', 20), 'صيانة جديدة'));
-}
 
 function salesView() {
   return h('div', seg([['inv', 'الفواتير'], ['rep', 'الصيانة']], ui.salesSeg, (v) => { ui.salesSeg = v; render(); }), ui.salesSeg === 'inv' ? invoicesView() : repairsView());
 }
 route('sales', { title: () => 'المبيعات', view: salesView });
 
-// ───────────────────────── الصيانة ─────────────────────────
+// ───────────────────────── الصيانة: نوع العطل + المبلغ ─────────────────────────
 
-const empOptions = () => Object.values(S().employees).filter((e) => e.active).map((e) => ({ v: e.id, l: e.name }));
+const faultOf = (d) => (S().repairs[d.repairId] || {}).fault || 'صيانة';
 
-function repairForm(r) {
-  openForm({
-    title: r ? 'تعديل أمر الصيانة' : 'استلام جهاز للصيانة',
-    fields: [
-      { key: 'customerName', label: 'اسم العميل', type: 'text', req: true },
-      { key: 'phone', label: 'الهاتف', type: 'tel' },
-      { key: 'partyId', label: 'ربط بحساب عميل (للدين)', type: 'party', role: 'customer', placeholder: 'اختياري — مطلوب إن سيُترك دين' },
-      { key: 'device', label: 'نوع الهاتف', type: 'text', req: true },
-      { key: 'fault', label: 'العطل', type: 'text' },
-      { key: 'fee', label: 'أجرة الصيانة المتفق عليها ₪', type: 'money' },
-      { key: 'techId', label: 'الفني', type: 'select', empty: 'بدون فني', options: empOptions },
-      { key: 'commission', label: 'عمولة الفني ₪', type: 'money', show: (v) => !!v.techId },
-      { key: 'notes', label: 'ملاحظات', type: 'text' },
-    ],
-    initial: r ? { customerName: r.customerName, phone: r.phone, partyId: r.partyId || '', device: r.device, fault: r.fault, fee: r.fee, techId: r.techId || '', commission: r.commission, notes: r.notes } : {},
-    submit: (i, k) => {
-      const data = { ...i, partyId: i.partyId || null, techId: i.techId || null, fee: i.fee ?? 0, commission: i.techId ? (i.commission ?? 0) : 0 };
-      if (r) return { item: app.books.updateRepair(r.id, { customerName: data.customerName, phone: data.phone || '', partyId: data.partyId, device: data.device, fault: data.fault || '', fee: data.fee, techId: data.techId, commission: data.commission, notes: data.notes || '' }) };
-      return app.books.createRepair(data, k);
-    },
-    onDone: (res) => { if (!r) go('repair', { id: res.item.id }); },
-    success: r ? 'تم التعديل' : 'تم استلام الجهاز',
-  });
-}
-
-function partsCard(r) {
-  const editable = ['received', 'in_progress', 'ready'].includes(r.status);
-  const upd = (parts) => app.books.updateRepair(r.id, { parts });
-  const save = (parts) => act(() => upd(parts), { success: 'تم تحديث القطع' });
-  return h('div.card', h('h3', 'القطع المستخدمة'),
-    ...(r.parts.length ? r.parts.map((p, i) => h('div.row', h('div', h('b', p.name), h('small', ` × ${p.qty}${p.productId ? ' • من المخزون' : ' • خارجية ' + fm(p.unitCost)}`)),
-      editable ? h('button.icon-btn', { onclick: () => save(r.parts.filter((_, j) => j !== i)) }, icon('trash', 18)) : null)) : [h('div.hint', 'لا توجد قطع')]),
-    editable ? h('div.actions',
-      h('button.btn.sm.ghost', { onclick: () => pickProduct({ showCost: true, onPick: (p) => openForm({ title: 'كمية ' + p.name, fields: [{ key: 'qty', label: 'الكمية', type: 'int', req: true }], initial: { qty: 1 }, submit: (i) => upd([...r.parts, { productId: p.id, qty: i.qty }]), success: 'تمت إضافة القطعة' }) }) }, 'قطعة من المخزون'),
-      h('button.btn.sm.ghost', { onclick: () => openForm({ title: 'قطعة خارجية', intro: 'قطعة اشتريتها من الخارج لهذا الجهاز؛ تُدفع من صندوق عند التسليم.', fields: [{ key: 'name', label: 'اسم القطعة', type: 'text', req: true }, { key: 'qty', label: 'الكمية', type: 'int', req: true }, { key: 'unitCost', label: 'تكلفة الوحدة ₪', type: 'money', req: true }], initial: { qty: 1 }, submit: (i) => upd([...r.parts, { productId: null, name: i.name, qty: i.qty, unitCost: i.unitCost }]), success: 'تمت إضافة القطعة' }) }, 'قطعة خارجية')) : null);
-}
-
-function deliverForm(r) {
-  const deposits = Object.values(S().docs).filter((d) => d.kind === 'repair_deposit' && d.repairId === r.id && d.status === 'active' && !d.consumedBy && !d.refunded);
-  const D = deposits.reduce((a, d) => a + d.amount, 0);
-  const external = r.parts.some((p) => !p.productId);
-  openForm({
-    title: 'تسليم الجهاز — ' + r.number,
-    intro: (v) => {
-      const fee = typeof v.fee === 'number' ? v.fee : safe(v.fee);
-      const paid = typeof v.amount === 'number' ? v.amount : safe(v.amount);
-      const rem = fee - D - paid;
-      return [h('div.totals', h('div.row', h('span.mut', 'الأجرة'), money(fee, { plain: true })), D ? h('div.row', h('span.mut', 'عربون مخصوم'), money(-D)) : null,
-        h('div.row', h('span.mut', 'المدفوع الآن'), money(paid, { plain: true })),
-        h('div.row.total', h('span', rem > 0 ? 'يبقى ديناً على العميل' : 'تمام'), h('span', { class: rem !== 0 ? 'neg' : 'pos' }, money(rem, { plain: true }))))];
-    },
-    fields: [
-      { key: 'fee', label: 'الأجرة النهائية ₪', type: 'money', req: true },
-      { key: 'amount', label: 'المدفوع الآن ₪', type: 'money' },
-      { key: 'accountId', label: 'يُودَع في', type: 'fund', def: '1010' },
-      { key: 'commission', label: 'عمولة الفني ₪', type: 'money', show: () => !!r.techId },
-      { key: 'externalPartsAccountId', label: 'القطع الخارجية دُفعت من', type: 'fund', def: '1010', show: () => external },
-      { key: 'date', label: 'التاريخ', type: 'date' },
-    ],
-    initial: { fee: r.fee, amount: Math.max(0, r.fee - D), commission: r.commission },
-    submit: (i, k) => {
-      const input = { repairId: r.id, fee: i.fee, date: i.date, payments: i.amount ? [{ accountId: i.accountId, amount: i.amount }] : [] };
-      if (r.techId) input.commission = i.commission ?? 0;
-      if (external) input.externalPartsAccountId = i.externalPartsAccountId;
-      return app.books.deliverRepair(input, k);
-    },
-    onDone: (res) => replace('doc', { id: res.doc.id }),
-    success: 'تم التسليم وتسجيل الإيراد',
-    submitLabel: 'تأكيد التسليم',
-  });
-}
-function safe(t) { try { return t ? Math.round(parseFloat(String(t).replace(/,/g, '')) * 100) || 0 : 0; } catch { return 0; } }
-
-function repairView({ id }) {
-  const r = S().repairs[id];
-  if (!r) return h('div.empty', 'غير موجود');
-  const open = ['received', 'in_progress', 'ready'].includes(r.status);
-  const deps = Object.values(S().docs).filter((d) => d.kind === 'repair_deposit' && d.repairId === id && d.status === 'active');
-  const tech = r.techId && S().employees[r.techId];
-  const party = r.partyId && S().parties[r.partyId];
+function repairsView() {
+  const t = today();
+  const f = ['today', 'month', 'all'].includes(ui.repFilter) ? ui.repFilter : 'today';
+  let docs = docsSorted((d) => d.kind === 'repair_delivery');
+  if (f === 'today') docs = docs.filter((d) => d.date === t);
+  else if (f === 'month') docs = docs.filter((d) => monthOf(d.date) === monthOf(t));
+  const live = docs.filter((d) => d.status === 'active');
+  const total = live.reduce((a, d) => a + d.fee, 0);
+  const row = (d) => h('button.item' + (d.status === 'void' ? '.void' : ''), { onclick: () => go('doc', { id: d.id }) },
+    h('div.item-main', h('b', faultOf(d)), h('small', `${d.date} • ${d.number}`)),
+    h('div.item-side', money(d.fee, { plain: true }), d.status === 'void' ? h('span.badge.bad', 'ملغاة') : null));
   return h('div',
-    h('div.card.gold',
-      h('div.row', h('b', `${r.number} — ${r.customerName}`), h('span.badge.gold', STATUS_LABEL[r.status])),
-      h('div.row', h('span.mut', 'الجهاز'), h('b', r.device)),
-      r.fault ? h('div.row', h('span.mut', 'العطل'), h('span', r.fault)) : null,
-      r.phone ? h('div.row', h('span.mut', 'الهاتف'), h('span.num', r.phone)) : null,
-      h('div.row', h('span.mut', 'الأجرة'), money(r.fee, { plain: true })),
-      tech ? h('div.row', h('span.mut', 'الفني'), h('span', `${tech.name} • عمولة ${fm(r.commission)}`)) : null,
-      party ? h('div.row', h('span.mut', 'حساب العميل'), h('button.btn.sm.ghost', { onclick: () => go('party', { id: party.id, role: 'customer' }) }, party.name)) : null,
-      r.notes ? h('small', r.notes) : null),
-    open ? h('div.actions',
-      r.status !== 'in_progress' ? h('button.btn.ghost', { onclick: () => act((b) => b.setRepairStatus(id, 'in_progress'), { success: 'قيد العمل' }) }, 'بدء العمل') : null,
-      r.status !== 'ready' ? h('button.btn.ghost', { onclick: () => act((b) => b.setRepairStatus(id, 'ready'), { success: 'الجهاز جاهز' }) }, 'جاهز للتسليم') : null,
-      h('button.btn.ghost', { onclick: () => openDocForm('repair_deposit', { extra: { repairId: id } }) }, 'عربون'),
-      h('button.btn.gold', { onclick: () => deliverForm(r) }, 'تسليم وقبض'),
-      h('button.btn.ghost', { onclick: () => repairForm(r) }, icon('edit', 18), 'تعديل'),
-      h('button.btn.danger', { onclick: async () => { if (await confirmBox('إلغاء أمر الصيانة؟', { danger: true, ok: 'إلغاء الأمر' })) act((b) => b.cancelRepair(id), { success: 'تم الإلغاء' }); } }, 'إلغاء الأمر')) : null,
-    partsCard(r),
-    deps.length ? h('div.card', h('h3', 'العربون'), ...deps.map((d) => h('div.row', h('div', docRow(d)),
-      !d.consumedBy && !d.refunded && open ? h('button.btn.sm.ghost', { onclick: () => openForm({ title: 'استرداد عربون', fields: [{ key: 'accountId', label: 'يُدفع من', type: 'fund', def: '1010' }, { key: 'date', label: 'التاريخ', type: 'date' }], submit: (i, k) => app.books.repairDepositRefund({ depositId: d.id, ...i }, k), success: 'تم الاسترداد' }) }, 'استرداد') : h('span.badge', d.refunded ? 'مُسترد' : d.consumedBy ? 'مخصوم' : '')))) : null,
-    r.deliveryDocId ? h('div.card', h('h3', 'التسليم'), docRow(S().docs[r.deliveryDocId])) : null);
+    chips([['today', 'اليوم'], ['month', 'هذا الشهر'], ['all', 'الكل']], f, (v) => { ui.repFilter = v; render(); }),
+    h('div.kpis', { style: { marginTop: '10px' } },
+      h('div.kpi', h('div.k', 'إيراد الصيانة'), h('div.v', money(total, { plain: true }))),
+      h('div.kpi', h('div.k', 'عدد الأعمال'), h('div.v.num', String(live.length)))),
+    h('div.list', ...(docs.length ? docs.slice(0, 300).map(row) : [h('div.empty', 'لا توجد أعمال صيانة')])),
+    h('button.fab', { onclick: () => quickRepairForm() }, icon('plus', 20), 'صيانة جديدة'));
 }
-route('repair', { title: (p) => (S().repairs[p.id] ? S().repairs[p.id].number : 'صيانة'), view: repairView });
 
-Object.defineProperties(__m, { "repairForm": { get: () => repairForm, enumerable: true } });
+/** نموذج الصيانة: نوع العطل + المبلغ، ثم الصندوق الذي دخل فيه المبلغ (لازم لدقة الحسابات). */
+function quickRepairForm() {
+  openForm({
+    title: 'صيانة جديدة',
+    fields: [
+      { key: 'fault', label: 'نوع العطل', type: 'text', req: true },
+      { key: 'fee', label: 'مبلغ الصيانة ₪', type: 'money', req: true },
+      { key: 'accountId', label: 'دخل المبلغ في', type: 'fund', def: '1010' },
+    ],
+    initial: {},
+    submit: (i, k) => app.books.quickRepair({ fault: i.fault, fee: i.fee, accountId: i.accountId, date: today() }, k),
+    success: 'تم تسجيل الصيانة',
+  });
+}
+
+
+Object.defineProperties(__m, { "quickRepairForm": { get: () => quickRepairForm, enumerable: true } });
 };
 __defs["app/scr_home.js"] = function(__m){
 // HM — الشاشة الرئيسية: مؤشرات اليوم والشهر، الأرصدة، رسوم بيانية، واختصارات.
@@ -4504,7 +4446,7 @@ const { route, go, app, S, today, ui, tab } = __req("app/app.js");
 const { dashboard } = __req("js/core/reports.js");
 const { barChart } = __req("app/charts.js");
 const { openDocForm } = __req("app/docforms.js");
-const { repairForm } = __req("app/scr_sales.js");
+const { quickRepairForm } = __req("app/scr_sales.js");
 
 function kpi(label, val, { tap, cls } = {}) {
   return h(tap ? 'button.kpi.tap' : 'div.kpi', { onclick: tap }, h('div.k', label), h('div.v', { class: cls || '' }, val));
@@ -4534,7 +4476,7 @@ function homeView() {
     h('button.btn.ghost', { onclick: () => go('invoiceForm', { kind: 'purchase' }) }, 'شراء'),
     h('button.btn.ghost', { onclick: () => openDocForm('expense') }, 'مصروف'),
     h('button.btn.ghost', { onclick: () => openDocForm('receipt') }, 'تحصيل'),
-    h('button.btn.ghost', { onclick: () => repairForm() }, 'صيانة جديدة')));
+    h('button.btn.ghost', { onclick: () => quickRepairForm() }, 'صيانة جديدة')));
 
   out.push(h('div.kpis',
     h('div.kpi.hero', h('div.k', 'حقوق الملكية (رأس المال + الأرباح − المسحوبات)'), h('div.v', money(d.equity, { plain: true }))),
