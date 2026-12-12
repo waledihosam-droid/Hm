@@ -190,6 +190,9 @@ table.tbl{width:100%;border-collapse:collapse;font-size:14px}
 .splash{display:grid;place-items:center;height:100%;gap:14px;text-align:center;padding:24px}
 .hide{display:none!important}
 @media (min-width:700px){#app{max-width:520px;margin:0 auto;border-inline:1px solid var(--line)}.nav{max-width:520px;margin:0 auto}}
+
+.adv{margin:12px 0}.adv summary{cursor:pointer;color:var(--gold);padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:14px;margin-bottom:10px;list-style:none;font-size:14px}.adv summary::-webkit-details-marker{display:none}.adv[open] summary{border-color:var(--gold3)}
+.save-inline{margin:14px 0 8px}.save-inline .btn{width:100%;font-size:16px;padding:13px 6px}
 </style>
 </head>
 <body>
@@ -464,6 +467,14 @@ Object.defineProperties(__m, { "HMError": { get: () => HMError, enumerable: true
 __defs["app/dom.js"] = function(__m){
 // HM — أدوات DOM صغيرة: h() لبناء العناصر بدون innerHTML (يمنع حقن النصوص)، وتنسيقات العرض.
 const { formatMoney } = __req("js/core/util.js");
+
+// إصلاح: replaceChildren/append تكتب كلمة "null" كنص عند تمرير null/false (مثل شرط داخل قائمة). نتجاهلها كما يفعل h().
+for (const name of ['replaceChildren', 'append', 'prepend']) {
+  const orig = Element.prototype[name];
+  Element.prototype[name] = function (...nodes) {
+    return orig.apply(this, nodes.flat().filter((x) => x !== null && x !== undefined && x !== false));
+  };
+}
 
 function h(tag, attrs, ...kids) {
   const m = /^([a-z0-9]*)((?:[.#][\w-]+)*)$/i.exec(tag);
@@ -3202,6 +3213,7 @@ const CFG = {
   open_stock: { title: 'مخزون افتتاحي', editTitle: 'تعديل مخزون افتتاحي', pk: 'unitCost', plabel: 'تكلفة الوحدة', run: (b, i, k) => b.openStock(i, k), parties: false },
 };
 const drafts = new Map();
+let lastSaleFund = '';   // آخر صندوق استُخدم في بيع: يُقترح تلقائياً في البيع التالي
 
 function draftFromDoc(doc) {
   const i = doc.input;
@@ -3220,10 +3232,11 @@ function invoiceFormView({ kind, editId, partyId }) {
   const dk = kind + ':' + (editId || 'new');
   let st = drafts.get(dk);
   if (!st) {
-    st = editId ? draftFromDoc(S().docs[editId]) : { date: today(), partyId: partyId || '', customerName: '', customerPhone: '', lines: [], discount: '', payments: [], notes: '', opKey: uid() };
+    st = editId ? draftFromDoc(S().docs[editId]) : { date: today(), partyId: partyId || '', customerName: '', customerPhone: '', lines: [], discount: '', payments: [], notes: '', opKey: uid(), fund: lastSaleFund || '1010', paidNow: '' };
     drafts.set(dk, st);
   }
   const isSale = kind === 'sale';
+  const simple = isSale && !editId;   // نموذج البيع المبسّط: الصنف والكمية والسعر والصندوق
   const linesBox = h('div.lines');
   const totalsBox = h('div.totals');
   const payBox = h('div');
@@ -3244,7 +3257,15 @@ function invoiceFormView({ kind, editId, partyId }) {
     return { gross, ld, inv, net, paid, rem: net - paid, est };
   };
 
+  // في النموذج المبسّط: يُدفع كامل الصافي إلى الصندوق المختار (إلا إذا حدّد المستخدم مبلغاً أقل في الخيارات الإضافية)
+  const syncSimplePay = () => {
+    const net = calc().net;
+    const amt = st.paidNow !== '' ? softMoney(st.paidNow) : Math.max(0, net);
+    st.payments = amt > 0 ? [{ accountId: st.fund, amount: plainMoney(amt) }] : [];
+  };
+
   const drawTotals = () => {
+    if (simple) syncSimplePay();
     const c = calc();
     st.lines.forEach((l) => { if (l._tot) l._tot.textContent = fm(softInt(l.qty) * softMoney(l.price) - softMoney(l.discount)); });
     if (kind === 'open_stock') {
@@ -3272,7 +3293,7 @@ function invoiceFormView({ kind, editId, partyId }) {
       h('div.line-grid',
         h('div', h('span.mini-lbl', 'الكمية'), h('div.stepper', h('button', { type: 'button', onclick: () => bump(1) }, '+'), qty, h('button', { type: 'button', onclick: () => bump(-1) }, '−'))),
         h('div', h('span.mini-lbl', cfg.plabel + ' ₪'), moneyInput(ln.price, (v) => { ln.price = v; drawTotals(); })),
-        isSale ? h('div', h('span.mini-lbl', 'خصم السطر ₪'), moneyInput(ln.discount, (v) => { ln.discount = v; drawTotals(); })) : h('div')));
+        isSale && !simple ? h('div', h('span.mini-lbl', 'خصم السطر ₪'), moneyInput(ln.discount, (v) => { ln.discount = v; drawTotals(); })) : h('div')));
   };
 
   const drawLines = () => {
@@ -3313,6 +3334,7 @@ function invoiceFormView({ kind, editId, partyId }) {
     h('input.inp', { placeholder: 'الهاتف', type: 'tel', dir: 'ltr', value: st.customerPhone, oninput: (e) => { st.customerPhone = e.target.value; } }));
 
   const build = (autoCash) => {
+    if (simple) syncSimplePay();
     if (!st.lines.length) throw new HMError('NO_LINES', 'أضف صنفاً واحداً على الأقل');
     const lines = st.lines.map((l) => {
       const q = intOrNull(l.qty);
@@ -3342,20 +3364,38 @@ function invoiceFormView({ kind, editId, partyId }) {
     let input;
     try { input = build(autoCash); } catch (e) { toast(e.message, 'err', 4000); return; }
     const r = await act((b) => (editId ? b.edit(editId, input, st.opKey) : cfg.run(b, input, st.opKey)), { success: editId ? 'تم تعديل الفاتورة' : 'تم حفظ الفاتورة' });
-    if (r) { drafts.delete(dk); replace('doc', { id: r.doc.id }); }
+    if (r) { if (simple) lastSaleFund = st.fund; drafts.delete(dk); replace('doc', { id: r.doc.id }); }
   };
 
   paintParty();
   drawLines();
   drawPay();
 
+  const dateCard = h('div.card',
+    field('التاريخ', h('input.inp', { type: 'date', value: st.date, onchange: (e) => { st.date = e.target.value; } })),
+    cfg.parties ? field(cfg.who, partyBtn) : null,
+    cfg.parties ? walkin : null);
+  const addBtn = h('button.btn.sm.gold', { type: 'button', onclick: () => pickProduct({ showCost: !isSale, onlyInStock: false, onPick: addLine }) }, icon('plus', 16), 'إضافة صنف');
+
+  if (simple) {
+    return h('div',
+      h('div.sec', h('b', 'الأصناف'), addBtn),
+      linesBox,
+      totalsBox,
+      field('الصندوق (يدخل فيه المبلغ)', selectEl(fundOptions(), st.fund, (v) => { st.fund = v; drawTotals(); })),
+      h('details.adv',
+        h('summary', 'خيارات إضافية: التاريخ، العميل، الخصم، الدين'),
+        dateCard,
+        field('خصم على الفاتورة كلها ₪', moneyInput(st.discount, (v) => { st.discount = v; drawTotals(); })),
+        field('المدفوع الآن ₪ (فارغ = كامل المبلغ؛ الباقي دين على العميل)', moneyInput(st.paidNow, (v) => { st.paidNow = v; drawTotals(); })),
+        field('ملاحظات', h('input.inp', { value: st.notes, oninput: (e) => { st.notes = e.target.value; } }))),
+      h('div.save-inline', h('button.btn.primary.block', { type: 'button', onclick: () => save(false) }, 'حفظ البيع')));
+  }
+
   return h('div',
     editId ? h('div.warnbox', 'التعديل يلغي الفاتورة القديمة بقيد عكسي ويسجل الجديدة بنفس الرقم — كل شيء يبقى في السجل.') : null,
-    h('div.card',
-      field('التاريخ', h('input.inp', { type: 'date', value: st.date, onchange: (e) => { st.date = e.target.value; } })),
-      cfg.parties ? field(cfg.who, partyBtn) : null,
-      cfg.parties ? walkin : null),
-    h('div.sec', h('b', 'الأصناف'), h('button.btn.sm.gold', { type: 'button', onclick: () => pickProduct({ showCost: !isSale, onlyInStock: false, onPick: addLine }) }, icon('plus', 16), 'إضافة صنف')),
+    dateCard,
+    h('div.sec', h('b', 'الأصناف'), addBtn),
     linesBox,
     kind === 'open_stock' ? null : field('خصم على الفاتورة كلها ₪', moneyInput(st.discount, (v) => { st.discount = v; drawTotals(); })),
     totalsBox,
