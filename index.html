@@ -3552,8 +3552,13 @@ function returnSheet(d) {
   const rem = d.lines.map((l) => l.qty - l.returned);
   if (!rem.some((x) => x > 0)) { toast('لا توجد كميات متاحة للإرجاع', 'warn'); return; }
   const opKey = uid();
-  const fundSel = { v: '1010' };
+  // الصندوق الافتراضي = الذي دفع فيه الزبون/المورد أصلاً (الأكبر مبلغاً)، وإلا النقد
+  const pays = (d.input && d.input.payments) || [];
+  const mainPay = pays.slice().sort((a, b) => b.amount - a.amount)[0];
+  const defFund = mainPay && S().accounts[mainPay.accountId] && S().accounts[mainPay.accountId].active ? mainPay.accountId : '1010';
+  const fundSel = { v: defFund };
   const refundEl = h('div.row.total');
+  const splitEl = h('div');
   const rowEls = d.lines.map((l, i) => {
     if (rem[i] <= 0) return null;
     const val = h('b.num', '0');
@@ -3564,14 +3569,21 @@ function returnSheet(d) {
   const calc = () => {
     let r = 0;
     d.lines.forEach((l, i) => { if (qty[i] > 0) r += qty[i] === rem[i] && l.returned + qty[i] === l.qty ? l.lineNet - l.refunded : Math.round((l.lineNet * qty[i]) / l.qty); });
+    const outstanding = d.partyId ? d.credit - d.settled : 0;
+    const debtPart = Math.min(r, Math.max(0, outstanding));
+    const cashPart = r - debtPart;
+    const fname = (S().accounts[fundSel.v] || {}).name || 'الصندوق';
     refundEl.replaceChildren(h('span', 'المبلغ المرتجع (تقريبي)'), money(r, { plain: true }));
+    splitEl.replaceChildren(r <= 0 ? '' : h('div', { style: { fontSize: '13px', lineHeight: '1.8', margin: '4px 2px 8px' } },
+      debtPart > 0 ? h('div', (sale ? 'يُخصم من دين العميل: ' : 'يُخصم من دينك للمورد: '), money(debtPart, { plain: true })) : '',
+      cashPart > 0 ? h('div', (sale ? 'يُخرج من «' + fname + '»: ' : 'يدخل إلى «' + fname + '»: '), money(cashPart, { plain: true })) : h('div', 'لا حركة على الصناديق')));
   };
   calc();
   const sh = sheet({
     title: sale ? 'مرتجع مبيعات — ' + d.number : 'مرتجع مشتريات — ' + d.number, wide: true,
     body: h('div', h('p.hint', sale ? 'يُخصم أولاً من دين العميل إن وجد، والباقي يُرد من الصندوق المختار.' : 'يُخصم أولاً من دينك للمورد، والباقي يُستلم في الصندوق المختار.'),
-      ...rowEls, refundEl,
-      field(sale ? 'الرد من صندوق' : 'الاستلام في صندوق', selectEl(fundOptions(), '1010', (v) => { fundSel.v = v; })),
+      ...rowEls, refundEl, splitEl,
+      field(sale ? 'الرد من صندوق' : 'الاستلام في صندوق', selectEl(fundOptions(), defFund, (v) => { fundSel.v = v; calc(); })),
       h('button.btn.primary.block', {
         onclick: async () => {
           const items = d.lines.map((l, i) => ({ index: i, qty: qty[i] })).filter((x) => x.qty > 0);
