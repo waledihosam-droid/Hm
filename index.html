@@ -193,6 +193,8 @@ table.tbl{width:100%;border-collapse:collapse;font-size:14px}
 
 .adv{margin:12px 0}.adv summary{cursor:pointer;color:var(--gold);padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:14px;margin-bottom:10px;list-style:none;font-size:14px}.adv summary::-webkit-details-marker{display:none}.adv[open] summary{border-color:var(--gold3)}
 .save-inline{margin:14px 0 8px}.save-inline .btn{width:100%;font-size:16px;padding:13px 6px}
+.msg-ic{display:inline-flex;align-items:center;justify-content:center;width:42px;height:42px;margin-inline-start:6px;border:1px solid var(--line);border-radius:12px;color:var(--gold);flex:none}.msg-ic:active{background:#1b1b1f}
+a.btn.disabled{opacity:.45}a.btn{display:flex;align-items:center;justify-content:center;gap:6px;text-decoration:none}
 </style>
 </head>
 <body>
@@ -4632,6 +4634,93 @@ route('product', { title: (p) => (S().products[p.id] ? S().products[p.id].name :
 
 Object.defineProperties(__m, {  });
 };
+__defs["app/msg.js"] = function(__m){
+// HM — رسالة للعميل/المورد بقيمة حسابه: واتساب أو رسالة نصية أو مشاركة. لا شيء يُرسل تلقائياً؛ المستخدم يراجع النص ثم يضغط.
+const { h, icon, fm } = __req("app/dom.js");
+const { sheet, toast, act, S, today } = __req("app/app.js");
+const { partyStatement } = __req("js/core/reports.js");
+const { shareText } = __req("app/share.js");
+
+const BIZ = 'حسام موبايل';
+const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+const iso = (t) => '\u2066' + t + '\u2069';   // يعزل الأرقام والتواريخ داخل النص العربي فلا ينعكس ترتيبها
+const dmy = (d) => iso(d.split('-').reverse().join('/'));
+const amt = (a) => iso(fm(a));
+
+/** رقم دولي بلا + لروابط واتساب. المحلي (059…/056…) يصير 970… ؛ من يريد 972 يكتب الرقم دولياً. '' إن لم يصلح. */
+function waNumber(raw) {
+  let d = String(raw || '').replace(/[\s\-().‎‏]/g, '').replace(/[٠-٩]/g, (c) => String(AR_DIGITS.indexOf(c)));
+  if (d.startsWith('+')) d = d.slice(1);
+  else if (d.startsWith('00')) d = d.slice(2);
+  else if (d.startsWith('0')) d = '970' + d.slice(1);
+  else if (/^5\d{8}$/.test(d)) d = '970' + d;
+  if (!/^\d{11,15}$/.test(d)) return '';
+  return d;
+}
+
+/** نص الرسالة حسب نوع الحساب واتجاه الرصيد. bal موجب = لنا (عميل) / علينا (مورد). */
+function balanceMessage(name, role, bal, date) {
+  const D = dmy(date);
+  const hello = `السلام عليكم ${name}،`;
+  const tail = `\n— ${BIZ}`;
+  if (role === 'supplier') {
+    if (bal > 0) return `${hello}\nرصيد حسابكم لدينا حتى ${D}: لكم علينا ${amt(bal)}.\nنرجو مطابقته معكم. شكراً لتعاملكم.${tail}`;
+    if (bal < 0) return `${hello}\nرصيد حسابنا لديكم حتى ${D}: لنا عندكم ${amt(-bal)}.\nنرجو مطابقته معكم. شكراً لتعاملكم.${tail}`;
+    return `${hello}\nحسابنا معكم حتى ${D} مُسدَّد بالكامل (الرصيد صفر). شكراً لتعاملكم.${tail}`;
+  }
+  if (bal > 0) return `${hello}\nرصيد حسابك لدينا حتى ${D}: عليك ${amt(bal)}.\nنرجو التكرّم بالتسديد في أقرب وقت. شكراً لتعاملك معنا.${tail}`;
+  if (bal < 0) return `${hello}\nرصيد حسابك لدينا حتى ${D}: لك عندنا ${amt(-bal)}.\nشكراً لتعاملك معنا.${tail}`;
+  return `${hello}\nحسابك لدينا حتى ${D} مُسدَّد بالكامل (الرصيد صفر). شكراً لتعاملك معنا.${tail}`;
+}
+
+/** نافذة الرسالة: نص قابل للتعديل + رقم الهاتف (يُحفظ في الحساب إن كان جديداً). */
+function messageSheet(id, role) {
+  const p = S().parties[id];
+  if (!p) return null;
+  const bal = partyStatement(S(), id, role).balance;
+  const ta = h('textarea.inp', { rows: 8, style: { minHeight: '150px', lineHeight: '1.7' } });
+  ta.value = balanceMessage(p.name, role, bal, today());
+  const phone = h('input.inp', { type: 'tel', inputmode: 'tel', dir: 'ltr', placeholder: '059xxxxxxx', value: p.phone || '' });
+  const wa = h('a.btn.primary.block', { target: '_blank', rel: 'noopener' }, 'واتساب');
+  const sms = h('a.btn.ghost.block');
+  const hint = h('small.mut', { style: { display: 'block', margin: '6px 2px 0' } });
+
+  const saveNewPhone = () => {
+    const v = phone.value.trim();
+    if (v && v !== (p.phone || '')) act((b) => ({ item: b.updateParty(id, { name: p.name, phone: v, notes: p.notes || '' }) }), { quiet: true });
+  };
+  const refresh = () => {
+    const n = waNumber(phone.value);
+    const text = encodeURIComponent(ta.value);
+    wa.classList.toggle('disabled', !n);
+    if (n) wa.setAttribute('href', `https://wa.me/${n}?text=${text}`); else wa.removeAttribute('href');
+    const raw = phone.value.trim().replace(/[\s\-()]/g, '');
+    if (raw) sms.setAttribute('href', `sms:${raw}&body=${text}`); else sms.removeAttribute('href');
+    sms.classList.toggle('disabled', !raw);
+    hint.textContent = !phone.value.trim() ? 'اكتب رقم الهاتف لتفعيل واتساب والرسالة النصية، أو استخدم «مشاركة» واختر جهة الاتصال بنفسك.'
+      : !n ? 'الرقم غير صالح لواتساب. اكتبه مثل 0599123456 أو +970599123456.' : '';
+  };
+  ta.addEventListener('input', refresh);
+  phone.addEventListener('input', refresh);
+  wa.addEventListener('click', (e) => { if (!waNumber(phone.value)) { e.preventDefault(); toast('أدخل رقم هاتف صالح', 'warn'); return; } saveNewPhone(); });
+  sms.addEventListener('click', (e) => { if (!phone.value.trim()) { e.preventDefault(); toast('أدخل رقم الهاتف', 'warn'); return; } saveNewPhone(); });
+  refresh();
+
+  const sh = sheet({
+    title: 'رسالة إلى ' + p.name,
+    body: h('div',
+      h('label.field', h('span', 'نص الرسالة (يمكنك تعديله)'), ta),
+      h('label.field', h('span', 'رقم الهاتف'), phone), hint,
+      h('div.btn-col', { style: { marginTop: '12px' } },
+        wa, sms,
+        h('button.btn.ghost.block', { onclick: () => shareText(ta.value, 'رسالة') }, icon('share', 18), 'مشاركة (اختر جهة الاتصال)'),
+        h('button.btn.ghost.block', { onclick: () => sh.close() }, 'إغلاق'))),
+  });
+  return sh;
+}
+
+Object.defineProperties(__m, { "waNumber": { get: () => waNumber, enumerable: true }, "balanceMessage": { get: () => balanceMessage, enumerable: true }, "messageSheet": { get: () => messageSheet, enumerable: true } });
+};
 __defs["app/scr_accounts.js"] = function(__m){
 // HM — تبويب الحسابات: العملاء، الموردون، الصناديق والمحافظ، كشوف الحساب.
 const { h, icon, money, fm, KIND_LABEL } = __req("app/dom.js");
@@ -4641,7 +4730,8 @@ const { openDocForm } = __req("app/docforms.js");
 const { docRow, docsSorted, acctName } = __req("app/scr_docs.js");
 const { partyStatement, fundLedger, debts } = __req("js/core/reports.js");
 const { buildPdf } = __req("app/pdf.js");
-const { offerFile, shareText, guard } = __req("app/share.js");
+const { offerFile, guard } = __req("app/share.js");
+const { messageSheet } = __req("app/msg.js");
 const { monthOf, monthRange, addDays } = __req("js/core/util.js");
 
 const seg = (items, cur, set) => h('div.seg', items.map(([id, l]) => h('button', { class: cur === id ? 'on' : '', onclick: () => set(id) }, l)));
@@ -4657,7 +4747,8 @@ function partiesView(role) {
       .sort((a, b) => Math.abs(b.bal) - Math.abs(a.bal) || a.p.name.localeCompare(b.p.name, 'ar'));
     box.replaceChildren(...(list.length ? list.map(({ p, bal }) => h('button.item', { onclick: () => go('party', { id: p.id, role }) },
       h('div.item-main', h('b', p.name), h('small', p.phone || '')),
-      h('div.item-side', bal ? money(bal, { plain: true }) : h('small', 'مُسدَّد'), bal ? h('small', supplier ? 'علينا' : 'لنا') : null))) : [h('div.empty', supplier ? 'لا يوجد موردون بعد' : 'لا يوجد عملاء بعد')]));
+      h('div.item-side', bal ? money(bal, { plain: true }) : h('small', 'مُسدَّد'), bal ? h('small', supplier ? 'علينا' : 'لنا') : null),
+      h('span.msg-ic', { role: 'button', 'aria-label': 'إرسال رسالة بالرصيد', onclick: (e) => { e.stopPropagation(); messageSheet(p.id, role); } }, icon('share', 20)))) : [h('div.empty', supplier ? 'لا يوجد موردون بعد' : 'لا يوجد عملاء بعد')]));
   };
   draw();
   return h('div',
@@ -4717,7 +4808,7 @@ function partyView({ id, role }) {
       supplier ? h('button.btn.ghost', { onclick: () => go('invoiceForm', { kind: 'purchase', partyId: id }) }, 'فاتورة شراء')
         : h('button.btn.ghost', { onclick: () => go('invoiceForm', { kind: 'sale', partyId: id }) }, 'فاتورة بيع'),
       h('button.btn.ghost', { onclick: guard(async () => { const { spec } = statementSpec(p, role); offerFile(await buildPdf(spec), `HM-statement-${p.id}-${today()}.pdf`, { title: 'كشف الحساب جاهز' }); }) }, icon('share', 18), 'كشف PDF'),
-      h('button.btn.ghost', { onclick: () => shareText(`كشف حساب ${p.name}\nالرصيد ${supplier ? 'علينا' : 'لنا'}: ${fm(st.balance)}\n— حسام موبايل`, 'كشف حساب') }, 'رسالة نصية'),
+      h('button.btn.gold', { onclick: () => messageSheet(id, role) }, icon('share', 18), 'إرسال رسالة بالرصيد'),
       h('button.btn.ghost', { onclick: () => openDocForm(supplier ? 'open_ap' : 'open_ar', { initial: { partyId: id } }) }, 'دين سابق'),
       h('button.btn.ghost', { onclick: () => openForm({ title: 'تعديل الحساب', fields: [{ key: 'name', label: 'الاسم', type: 'text', req: true }, { key: 'phone', label: 'الهاتف', type: 'tel' }, { key: 'notes', label: 'ملاحظات', type: 'text' }], initial: p, submit: (i) => ({ item: app.books.updateParty(id, { name: i.name, phone: i.phone || '', notes: i.notes || '' }) }), success: 'تم الحفظ' }) }, icon('edit', 18), 'تعديل')),
     h('div.sec', h('b', 'كشف الحساب')),
