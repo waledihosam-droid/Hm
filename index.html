@@ -10,8 +10,8 @@
 <meta name="theme-color" content="#000000">
 <meta name="format-detection" content="telephone=no">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="apple-touch-icon" href="icon-180.png">
-<link rel="icon" href="icon-180.png">
+<link rel="apple-touch-icon" href="icon-180.png?v=2">
+<link rel="icon" href="icon-180.png?v=2">
 <title>HM — حسام موبايل</title>
 <style>:root{--bg:#09090a;--card:#151517;--card2:#1c1c1f;--line:#2a2a2e;--gold:#d4af37;--gold2:#f5d878;--gold3:#8a6d1c;--tx:#f3efe4;--mut:#9a9486;--ok:#5cc98a;--bad:#ef6a5e;--warn:#e8b64a;--nav:64px;}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -4649,9 +4649,17 @@ const iso = (t) => '\u2066' + t + '\u2069';   // يعزل الأرقام وال�
 const dmy = (d) => iso(d.split('-').reverse().join('/'));
 const amt = (a) => iso(fm(a));
 
+/** ينظّف الرقم: يحوّل الأرقام العربية/الفارسية إلى لاتينية ويحذف كل ما ليس رقماً (المسافات والرموز المخفية القادمة من جهات الاتصال)، ويُبقي + في أوله فقط. */
+function cleanPhone(raw) {
+  let s = String(raw || '').replace(/[٠-٩]/g, (c) => String(AR_DIGITS.indexOf(c))).replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06F0));
+  const plus = /^[^\d+]*\+/.test(s);
+  s = s.replace(/\D/g, '');
+  return plus ? '+' + s : s;
+}
+
 /** رقم دولي بلا + لروابط واتساب. المحلي (059…/056…) يصير 970… ؛ من يريد 972 يكتب الرقم دولياً. '' إن لم يصلح. */
 function waNumber(raw) {
-  let d = String(raw || '').replace(/[\s\-().‎‏]/g, '').replace(/[٠-٩]/g, (c) => String(AR_DIGITS.indexOf(c)));
+  let d = cleanPhone(raw);
   if (d.startsWith('+')) d = d.slice(1);
   else if (d.startsWith('00')) d = d.slice(2);
   else if (d.startsWith('0')) d = '970' + d.slice(1);
@@ -4684,11 +4692,11 @@ function messageSheet(id, role) {
   ta.value = balanceMessage(p.name, role, bal, today());
   const phone = h('input.inp', { type: 'tel', inputmode: 'tel', dir: 'ltr', placeholder: '059xxxxxxx', value: p.phone || '' });
   const wa = h('a.btn.primary.block', { target: '_blank', rel: 'noopener' }, 'واتساب');
-  const sms = h('a.btn.ghost.block');
+  const sms = h('a.btn.ghost.block', 'رسالة نصية SMS');
   const hint = h('small.mut', { style: { display: 'block', margin: '6px 2px 0' } });
 
   const saveNewPhone = () => {
-    const v = phone.value.trim();
+    const v = cleanPhone(phone.value);
     if (v && v !== (p.phone || '')) act((b) => ({ item: b.updateParty(id, { name: p.name, phone: v, notes: p.notes || '' }) }), { quiet: true });
   };
   const refresh = () => {
@@ -4696,16 +4704,16 @@ function messageSheet(id, role) {
     const text = encodeURIComponent(ta.value);
     wa.classList.toggle('disabled', !n);
     if (n) wa.setAttribute('href', `https://wa.me/${n}?text=${text}`); else wa.removeAttribute('href');
-    const raw = phone.value.trim().replace(/[\s\-()]/g, '');
+    const raw = cleanPhone(phone.value);
     if (raw) sms.setAttribute('href', `sms:${raw}&body=${text}`); else sms.removeAttribute('href');
     sms.classList.toggle('disabled', !raw);
-    hint.textContent = !phone.value.trim() ? 'اكتب رقم الهاتف لتفعيل واتساب والرسالة النصية، أو استخدم «مشاركة» واختر جهة الاتصال بنفسك.'
+    hint.textContent = !raw ?'اكتب رقم الهاتف لتفعيل واتساب والرسالة النصية، أو استخدم «مشاركة» واختر جهة الاتصال بنفسك.'
       : !n ? 'الرقم غير صالح لواتساب. اكتبه مثل 0599123456 أو +970599123456.' : '';
   };
   ta.addEventListener('input', refresh);
   phone.addEventListener('input', refresh);
   wa.addEventListener('click', (e) => { if (!waNumber(phone.value)) { e.preventDefault(); toast('أدخل رقم هاتف صالح', 'warn'); return; } saveNewPhone(); });
-  sms.addEventListener('click', (e) => { if (!phone.value.trim()) { e.preventDefault(); toast('أدخل رقم الهاتف', 'warn'); return; } saveNewPhone(); });
+  sms.addEventListener('click', (e) => { if (!cleanPhone(phone.value)) { e.preventDefault(); toast('أدخل رقم الهاتف', 'warn'); return; } saveNewPhone(); });
   refresh();
 
   const sh = sheet({
@@ -4721,7 +4729,7 @@ function messageSheet(id, role) {
   return sh;
 }
 
-Object.defineProperties(__m, { "waNumber": { get: () => waNumber, enumerable: true }, "balanceMessage": { get: () => balanceMessage, enumerable: true }, "messageSheet": { get: () => messageSheet, enumerable: true } });
+Object.defineProperties(__m, { "cleanPhone": { get: () => cleanPhone, enumerable: true }, "waNumber": { get: () => waNumber, enumerable: true }, "balanceMessage": { get: () => balanceMessage, enumerable: true }, "messageSheet": { get: () => messageSheet, enumerable: true } });
 };
 __defs["app/scr_accounts.js"] = function(__m){
 // HM — تبويب الحسابات: العملاء، الموردون، الصناديق والمحافظ، كشوف الحساب.
