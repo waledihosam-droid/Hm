@@ -1695,7 +1695,8 @@ class Books {
 
   updateSettings(patch) {
     return this._atomic(() => {
-      for (const k of ['ownerName', 'blockNegativeFunds']) if (k in patch) this._set(this.s.settings, k, patch[k]);
+      if ('defaultFund' in patch) this._needFund(patch.defaultFund);
+      for (const k of ['ownerName', 'blockNegativeFunds', 'defaultFund']) if (k in patch) this._set(this.s.settings, k, patch[k]);
       return this.s.settings;
     });
   }
@@ -1836,6 +1837,16 @@ const app = {
 const ui = { salesSeg: 'inv', salesFilter: 'month', accSeg: 'customers', invSeg: 'items', cat: '', q: '', repFilter: 'today' };
 const S = () => app.books.s;
 const today = () => localDate(new Date());
+/** الصندوق الافتراضي لكل العمليات: بنك القدس (1020). يعود للنقد (1010) أو لأول صندوق فعّال فقط إن لم يكن متاحاً. */
+const defaultFund = () => {
+  const ac = S().accounts;
+  const ok = (id) => ac[id] && ac[id].group === 'fund' && ac[id].active;
+  const want = S().settings.defaultFund || '1020';
+  if (ok(want)) return want;
+  if (ok('1020')) return '1020';
+  if (ok('1010')) return '1010';
+  return (Object.values(ac).find((a) => a.group === 'fund' && a.active) || {}).id || '1010';
+};
 
 // ───────────────────────── الحفظ ─────────────────────────
 
@@ -2093,7 +2104,7 @@ async function adoptState(state, rev) {
 
 
 
-Object.defineProperties(__m, { "newState": { get: () => newState, enumerable: true }, "app": { get: () => app, enumerable: true }, "ui": { get: () => ui, enumerable: true }, "S": { get: () => S, enumerable: true }, "today": { get: () => today, enumerable: true }, "persist": { get: () => persist, enumerable: true }, "saveMeta": { get: () => saveMeta, enumerable: true }, "runAudit": { get: () => runAudit, enumerable: true }, "setState": { get: () => setState, enumerable: true }, "act": { get: () => act, enumerable: true }, "toast": { get: () => toast, enumerable: true }, "sheet": { get: () => sheet, enumerable: true }, "closeAllSheets": { get: () => closeAllSheets, enumerable: true }, "confirmBox": { get: () => confirmBox, enumerable: true }, "route": { get: () => route, enumerable: true }, "go": { get: () => go, enumerable: true }, "replace": { get: () => replace, enumerable: true }, "back": { get: () => back, enumerable: true }, "initHistory": { get: () => initHistory, enumerable: true }, "tab": { get: () => tab, enumerable: true }, "render": { get: () => render, enumerable: true }, "loadSaved": { get: () => loadSaved, enumerable: true }, "listSnapshots": { get: () => listSnapshots, enumerable: true }, "freshStart": { get: () => freshStart, enumerable: true }, "adoptState": { get: () => adoptState, enumerable: true } });
+Object.defineProperties(__m, { "newState": { get: () => newState, enumerable: true }, "app": { get: () => app, enumerable: true }, "ui": { get: () => ui, enumerable: true }, "S": { get: () => S, enumerable: true }, "today": { get: () => today, enumerable: true }, "defaultFund": { get: () => defaultFund, enumerable: true }, "persist": { get: () => persist, enumerable: true }, "saveMeta": { get: () => saveMeta, enumerable: true }, "runAudit": { get: () => runAudit, enumerable: true }, "setState": { get: () => setState, enumerable: true }, "act": { get: () => act, enumerable: true }, "toast": { get: () => toast, enumerable: true }, "sheet": { get: () => sheet, enumerable: true }, "closeAllSheets": { get: () => closeAllSheets, enumerable: true }, "confirmBox": { get: () => confirmBox, enumerable: true }, "route": { get: () => route, enumerable: true }, "go": { get: () => go, enumerable: true }, "replace": { get: () => replace, enumerable: true }, "back": { get: () => back, enumerable: true }, "initHistory": { get: () => initHistory, enumerable: true }, "tab": { get: () => tab, enumerable: true }, "render": { get: () => render, enumerable: true }, "loadSaved": { get: () => loadSaved, enumerable: true }, "listSnapshots": { get: () => listSnapshots, enumerable: true }, "freshStart": { get: () => freshStart, enumerable: true }, "adoptState": { get: () => adoptState, enumerable: true } });
 };
 __defs["js/core/reports.js"] = function(__m){
 // HM — التقارير: كلها دوال نقية تقرأ الحالة (القيود الخام) ولا تعدّل شيئاً.
@@ -2667,7 +2678,7 @@ function openForm({ title, fields, initial = {}, submit, onDone, success, submit
               : Object.values(S().employees).filter((e) => e.active).map((e) => ({ v: e.id, l: e.name })));
         const opts = build();
         if (!opts.length) { control = h('div.hint.neg', f.type === 'emp' ? 'أضف موظفاً أولاً من قسم الموظفين' : 'لا توجد خيارات'); break; }
-        if (vals[f.key] === undefined || !opts.some((o) => o.v === vals[f.key])) vals[f.key] = f.empty ? '' : (f.def && opts.some((o) => o.v === f.def) ? f.def : opts[0].v);
+        if (vals[f.key] === undefined || !opts.some((o) => o.v === vals[f.key])) vals[f.key] = f.empty ? '' : (() => { const dv = typeof f.def === 'function' ? f.def() : f.def; return dv && opts.some((o) => o.v === dv) ? dv : opts[0].v; })();
         const all = (o) => (f.empty ? [{ v: '', l: f.empty }, ...o] : o);
         control = selectEl(all(opts), vals[f.key], (v) => { vals[f.key] = v; refresh(); });
         parts[f.key] = {
@@ -2768,13 +2779,13 @@ Object.defineProperties(__m, { "plainMoney": { get: () => plainMoney, enumerable
 };
 __defs["app/docforms.js"] = function(__m){
 // HM — نماذج العمليات البسيطة (سند قبض، مصروف، تحويل…). نفس النموذج يخدم الإنشاء والتعديل.
-const { app, S, today } = __req("app/app.js");
+const { app, S, today, defaultFund } = __req("app/app.js");
 const { openForm, plainMoney } = __req("app/forms.js");
 const { KIND_LABEL } = __req("app/dom.js");
 
 const date = { key: 'date', label: 'التاريخ', type: 'date' };
 const notes = { key: 'notes', label: 'ملاحظات', type: 'text' };
-const fund = (key = 'accountId', label = 'من/إلى صندوق') => ({ key, label, type: 'fund', def: '1010' });
+const fund = (key = 'accountId', label = 'من/إلى صندوق') => ({ key, label, type: 'fund', def: defaultFund });
 
 const DOC_FORMS = {
   receipt: {
@@ -2813,8 +2824,8 @@ const DOC_FORMS = {
   transfer: {
     title: 'تحويل بين الصناديق والمحافظ',
     fields: [
-      { key: 'fromId', label: 'من', type: 'fund', def: '1010' },
-      { key: 'toId', label: 'إلى', type: 'fund', def: '1020' },
+      { key: 'fromId', label: 'من', type: 'fund', def: defaultFund },
+      { key: 'toId', label: 'إلى', type: 'fund', def: () => (defaultFund() === '1010' ? '1020' : '1010') },
       { key: 'amount', label: 'المبلغ ₪', type: 'money', req: true },
       { key: 'fee', label: 'رسوم التحويل ₪', type: 'money' },
       date, notes,
@@ -3156,7 +3167,7 @@ Object.defineProperties(__m, { "downloadBlob": { get: () => downloadBlob, enumer
 __defs["app/scr_docs.js"] = function(__m){
 // HM — شاشات العمليات: نموذج الفاتورة (بيع/شراء/مخزون افتتاحي)، تفاصيل أي عملية، المرتجعات، الإلغاء، والطباعة.
 const { h, icon, money, fm, KIND_LABEL, uid } = __req("app/dom.js");
-const { route, go, replace, app, S, act, toast, today, sheet, confirmBox } = __req("app/app.js");
+const { route, go, replace, app, S, act, toast, today, sheet, confirmBox, defaultFund } = __req("app/app.js");
 const { openForm, field, moneyInput, selectEl, fundOptions, pickParty, pickProduct, plainMoney, moneyOrNull, softMoney, intOrNull, softInt } = __req("app/forms.js");
 const { openDocForm, DOC_FORMS, editInitial } = __req("app/docforms.js");
 const { buildPdf } = __req("app/pdf.js");
@@ -3217,7 +3228,6 @@ const CFG = {
   open_stock: { title: 'مخزون افتتاحي', editTitle: 'تعديل مخزون افتتاحي', pk: 'unitCost', plabel: 'تكلفة الوحدة', run: (b, i, k) => b.openStock(i, k), parties: false },
 };
 const drafts = new Map();
-let lastSaleFund = '';   // آخر صندوق استُخدم في بيع: يُقترح تلقائياً في البيع التالي
 
 function draftFromDoc(doc) {
   const i = doc.input;
@@ -3236,7 +3246,7 @@ function invoiceFormView({ kind, editId, partyId }) {
   const dk = kind + ':' + (editId || 'new');
   let st = drafts.get(dk);
   if (!st) {
-    st = editId ? draftFromDoc(S().docs[editId]) : { date: today(), partyId: partyId || '', customerName: '', customerPhone: '', lines: [], discount: '', payments: [], notes: '', opKey: uid(), fund: lastSaleFund || '1010', paidNow: '' };
+    st = editId ? draftFromDoc(S().docs[editId]) : { date: today(), partyId: partyId || '', customerName: '', customerPhone: '', lines: [], discount: '', payments: [], notes: '', opKey: uid(), fund: defaultFund(), paidNow: '' };
     drafts.set(dk, st);
   }
   const isSale = kind === 'sale';
@@ -3322,8 +3332,8 @@ function invoiceFormView({ kind, editId, partyId }) {
         moneyInput(p.amount, (v) => { p.amount = v; drawTotals(); }),
         h('button.icon-btn', { type: 'button', onclick: () => { st.payments.splice(i, 1); drawPay(); drawTotals(); } }, icon('close', 18)))),
       h('div.actions',
-        h('button.btn.sm.ghost', { type: 'button', onclick: () => { st.payments.push({ accountId: '1010', amount: '' }); drawPay(); } }, icon('plus', 16), 'دفعة'),
-        h('button.btn.sm.ghost', { type: 'button', onclick: () => { st.payments = [{ accountId: '1010', amount: plainMoney(Math.max(0, calc().net)) }]; drawPay(); drawTotals(); } }, 'كامل المبلغ نقداً'),
+        h('button.btn.sm.ghost', { type: 'button', onclick: () => { st.payments.push({ accountId: defaultFund(), amount: '' }); drawPay(); } }, icon('plus', 16), 'دفعة'),
+        h('button.btn.sm.ghost', { type: 'button', onclick: () => { st.payments = [{ accountId: defaultFund(), amount: plainMoney(Math.max(0, calc().net)) }]; drawPay(); drawTotals(); } }, 'كامل المبلغ'),
         h('button.btn.sm.ghost', { type: 'button', onclick: () => { st.payments = []; drawPay(); drawTotals(); } }, 'دين كامل')));
   };
 
@@ -3357,7 +3367,7 @@ function invoiceFormView({ kind, editId, partyId }) {
     let pays = st.payments;
     if (autoCash && !pays.length) {
       const net = calc().net;
-      pays = [{ accountId: '1010', amount: plainMoney(net) }];
+      pays = [{ accountId: defaultFund(), amount: plainMoney(net) }];
     }
     input.payments = pays.map((p) => ({ accountId: p.accountId, amount: moneyOrNull(p.amount) })).filter((p) => p.amount);
     if (st.notes.trim()) input.notes = st.notes.trim();
@@ -3368,7 +3378,7 @@ function invoiceFormView({ kind, editId, partyId }) {
     let input;
     try { input = build(autoCash); } catch (e) { toast(e.message, 'err', 4000); return; }
     const r = await act((b) => (editId ? b.edit(editId, input, st.opKey) : cfg.run(b, input, st.opKey)), { success: editId ? 'تم تعديل الفاتورة' : 'تم حفظ الفاتورة' });
-    if (r) { if (simple) lastSaleFund = st.fund; drafts.delete(dk); replace('doc', { id: r.doc.id }); }
+    if (r) { drafts.delete(dk); replace('doc', { id: r.doc.id }); }
   };
 
   paintParty();
@@ -3552,10 +3562,7 @@ function returnSheet(d) {
   const rem = d.lines.map((l) => l.qty - l.returned);
   if (!rem.some((x) => x > 0)) { toast('لا توجد كميات متاحة للإرجاع', 'warn'); return; }
   const opKey = uid();
-  // الصندوق الافتراضي = الذي دفع فيه الزبون/المورد أصلاً (الأكبر مبلغاً)، وإلا النقد
-  const pays = (d.input && d.input.payments) || [];
-  const mainPay = pays.slice().sort((a, b) => b.amount - a.amount)[0];
-  const defFund = mainPay && S().accounts[mainPay.accountId] && S().accounts[mainPay.accountId].active ? mainPay.accountId : '1010';
+  const defFund = defaultFund(); // بنك القدس افتراضياً، ويمكن تغييره من القائمة
   const fundSel = { v: defFund };
   const refundEl = h('div.row.total');
   const splitEl = h('div');
@@ -4077,8 +4084,8 @@ Object.defineProperties(__m, { "loadLock": { get: () => loadLock, enumerable: tr
 __defs["app/scr_more.js"] = function(__m){
 // HM — تبويب المزيد: المصروفات، الموظفون، سجل العمليات، الإعداد الأولي، النسخ الاحتياطي، الإعدادات.
 const { h, icon, money, fm, KIND_LABEL } = __req("app/dom.js");
-const { route, go, replace, app, S, ui, render, act, toast, today, sheet, confirmBox, runAudit, persist, saveMeta, adoptState, listSnapshots, freshStart } = __req("app/app.js");
-const { openForm, field, selectEl, plainMoney } = __req("app/forms.js");
+const { route, go, replace, app, S, ui, render, act, toast, today, sheet, confirmBox, defaultFund, runAudit, persist, saveMeta, adoptState, listSnapshots, freshStart } = __req("app/app.js");
+const { openForm, field, selectEl, plainMoney, fundOptions } = __req("app/forms.js");
 const { openDocForm } = __req("app/docforms.js");
 const { docRow, docsSorted, acctName } = __req("app/scr_docs.js");
 const R = __req("js/core/reports.js");
@@ -4350,6 +4357,7 @@ function settingsView() {
   return h('div',
     h('div.card', h('h3', 'عام'),
       field('اسم المالك', h('input.inp', { value: st.ownerName, onchange: (e) => act((b) => b.updateSettings({ ownerName: e.target.value.trim() || st.ownerName }), { quiet: true }) })),
+      field('الصندوق الافتراضي لكل العمليات', selectEl(fundOptions({ withBalance: false }), defaultFund(), (v) => act((b) => b.updateSettings({ defaultFund: v }), { success: 'تم اعتماد الصندوق الافتراضي' }))),
       h('label.row', h('span', 'منع السحب من صندوق رصيده لا يكفي'), h('input', { type: 'checkbox', checked: !!st.blockNegativeFunds, onchange: (e) => act((b) => b.updateSettings({ blockNegativeFunds: e.target.checked }), { success: e.target.checked ? 'سيُمنع الرصيد السالب' : 'سيُسمح مع تحذير' }) })),
       h('small', 'الافتراضي: يُسمح مع تحذير، حتى لا يتعطل البيع.')),
     h('div.card', h('h3', 'القفل والأمان'),
@@ -4413,7 +4421,7 @@ Object.defineProperties(__m, { "barChart": { get: () => barChart, enumerable: tr
 __defs["app/scr_sales.js"] = function(__m){
 // HM — تبويب المبيعات: الفواتير، والصيانة (نوع العطل + المبلغ فقط).
 const { h, icon, money } = __req("app/dom.js");
-const { route, go, app, S, today, ui, render } = __req("app/app.js");
+const { route, go, app, S, today, ui, render, defaultFund } = __req("app/app.js");
 const { openForm } = __req("app/forms.js");
 const { docRow, docsSorted } = __req("app/scr_docs.js");
 const { monthOf } = __req("js/core/util.js");
@@ -4484,7 +4492,7 @@ function quickRepairForm() {
     fields: [
       { key: 'fault', label: 'نوع العطل', type: 'text', req: true },
       { key: 'fee', label: 'مبلغ الصيانة ₪', type: 'money', req: true },
-      { key: 'accountId', label: 'دخل المبلغ في', type: 'fund', def: '1010' },
+      { key: 'accountId', label: 'دخل المبلغ في', type: 'fund', def: defaultFund },
     ],
     initial: {},
     submit: (i, k) => app.books.quickRepair({ fault: i.fault, fee: i.fee, accountId: i.accountId, date: today() }, k),
