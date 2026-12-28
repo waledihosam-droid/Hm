@@ -537,7 +537,7 @@ const KIND_LABEL = {
   expense: 'مصروف', transfer: 'تحويل', stock_adjust: 'جرد / تسوية', salary_accrual: 'استحقاق راتب', advance: 'سلفة',
   salary_payment: 'دفع مستحقات', commission: 'عمولة', repair_deposit: 'عربون صيانة',
   repair_deposit_refund: 'استرداد عربون', repair_delivery: 'صيانة',
-  asset_buy: 'أصل ثابت', asset_sell: 'استبعاد أصل',
+  fund_merge: 'جمع الصناديق', asset_buy: 'أصل ثابت', asset_sell: 'استبعاد أصل',
 };
 
 const STATUS_LABEL = { received: 'تم الاستلام', in_progress: 'قيد العمل', ready: 'جاهز للتسليم', delivered: 'مُسلَّم', cancelled: 'ملغى' };
@@ -660,7 +660,7 @@ const KIND_PREFIX = {
   receipt: 'RC', disbursement: 'PV', expense: 'EXP', transfer: 'TR', stock_adjust: 'ADJ',
   salary_accrual: 'SAL', advance: 'ADV', salary_payment: 'SPY', commission: 'COM',
   repair_deposit: 'RD', repair_deposit_refund: 'RDR', repair_delivery: 'RPD', repair_job: 'RP',
-  asset_buy: 'FA', asset_sell: 'FS',
+  fund_merge: 'FM', asset_buy: 'FA', asset_sell: 'FS',
 };
 
 /** يضيف الحسابات الأساسية الناقصة إلى دفتر أُنشئ بإصدار أقدم (رصيدها صفر، فلا يتغير أي رقم). */
@@ -817,7 +817,8 @@ class Books {
   }
 
   _needFund(id) {
-    const a = this.s.accounts[id];
+    let a = this.s.accounts[id];
+    if (a && a.mergedInto) a = this.s.accounts[a.mergedInto]; // صندوق مدموج: كل عملية جديدة تذهب للصندوق الجامع
     if (!a || !a.active || a.group !== 'fund') fail('BAD_FUND', 'حساب الصندوق/المحفظة غير صالح');
     return a;
   }
@@ -854,7 +855,7 @@ class Books {
       }
       if (!d && !c) continue;
       const a = this.s.accounts[l.a];
-      if (!a || !a.active) fail('BAD_ACCOUNT', 'حساب محاسبي غير صالح');
+      if (!a || (!a.active && !a.mergedInto)) fail('BAD_ACCOUNT', 'حساب محاسبي غير صالح');
       if ((a.group === 'receivable' || a.group === 'payable') && !(l.p && this.s.parties[l.p])) {
         fail('NEEDS_PARTY', 'يجب تحديد العميل/المورد لهذه العملية');
       }
@@ -884,7 +885,7 @@ class Books {
         const k = l.a + '|' + tag;
         this._set(this.s.tagBal, k, (this.s.tagBal[k] || 0) + delta);
       }
-      if (a.group === 'fund' && l.c && a.bal < 0) {
+      if (a.group === 'fund' && l.c && a.bal < 0 && !a.mergedInto) {
         if (this.s.settings.blockNegativeFunds) {
           fail('INSUFFICIENT_FUNDS', `رصيد ${a.name} لا يكفي`);
         }
@@ -1353,6 +1354,45 @@ class Books {
     };
   }
 
+  /** يجمع كل الصناديق والمحافظ في صندوق واحد: قيد تحويل لكل رصيد، ثم إخفاء الباقي (السجل القديم يبقى). */
+  mergeFunds(targetId, opKey) {
+    return this._atomic(() => {
+      const dup = this._seen(opKey);
+      if (dup) return { item: dup, duplicate: true };
+      const target = this.s.accounts[targetId];
+      if (!target || target.group !== 'fund' || !target.active) fail('BAD_FUND', 'حساب الصندوق/المحفظة غير صالح');
+      const others = Object.values(this.s.accounts).filter((a) => a.group === 'fund' && a.id !== targetId && (a.active || a.mergedInto));
+      if (!others.some((a) => a.active)) fail('NO_CHANGE', 'لا توجد صناديق أخرى لجمعها');
+      for (const a of others) {
+        this._set(a, 'mergedInto', targetId);
+        this._set(a, 'active', false);
+      }
+      this._sweep(opKey);
+      this._set(this.s.settings, 'defaultFund', targetId);
+      this._set(this.s.ops, opKey, { coll: 'accounts', id: targetId });
+      return { item: target, duplicate: false };
+    });
+  }
+
+  /** ينقل أي رصيد ظهر في صندوق مدموج (بعد إلغاء عملية قديمة مثلاً) إلى الصندوق الجامع. */
+  _sweep(key) {
+    for (const a of Object.values(this.s.accounts)) {
+      if (a.mergedInto && a.bal !== 0) this._post('fund_merge', { fundId: a.id }, `sweep:${key}:${a.id}`);
+    }
+  }
+
+  _b_fund_merge(doc, i) {
+    const a = this.s.accounts[i.fundId];
+    if (!a || !a.mergedInto || !a.bal) fail('BAD_FUND', 'لا رصيد لنقله');
+    const t = this.s.accounts[a.mergedInto];
+    const amt = Math.abs(a.bal);
+    const [from, to] = a.bal > 0 ? [a, t] : [t, a];
+    Object.assign(doc, { amount: amt, fromId: from.id, toId: to.id });
+    return { lines: [{ a: to.id, d: amt }, { a: from.id, c: amt }], memo: 'جمع الصناديق: ' + a.name };
+  }
+
+  _v_fund_merge() { fail('NOT_VOIDABLE', 'قيد جمع الصناديق لا يُلغى'); }
+
   // — الأصول الثابتة (أثاث، أجهزة عمل، ديكور…): ليست بضاعة ولا مصروفاً —
 
   buyAsset(i, k) { return this._post('asset_buy', i, k); }
@@ -1636,6 +1676,7 @@ class Books {
     this._set(doc, 'status', 'void');
     this._set(doc, 'voidReason', reason);
     this._set(doc, 'voidedAt', this.now().toISOString());
+    this._sweep(doc.id);
   }
 
   /** تعديل = إلغاء العملية القديمة (قيد عكسي) + تسجيل جديدة بنفس الرقم، في معاملة واحدة. */
@@ -2839,6 +2880,7 @@ function openForm({ title, fields, initial = {}, submit, onDone, success, submit
     }
     const wrap = h('div.field-wrap', f.type === 'choice' ? h('div.field', h('span.lbl', f.label), control) : field(f.label, control, f.hint), f.extra ? f.extra(get, set, (k) => parts[k].rebuild && parts[k].rebuild()) : null);
     parts[f.key] = { ...(parts[f.key] || {}), wrap, f };
+    if (f.type === 'fund' && fundOptions().length === 1) wrap.classList.add('hide'); // صندوق واحد: لا داعي للسؤال
     root.append(wrap);
   }
 
@@ -3336,7 +3378,7 @@ function docWho(d) {
   if (d.kind === 'sale' && d.customerName) return d.customerName;
   if (d.empId) return empName(d.empId);
   if (d.kind === 'expense') return acctName(d.expenseAcct) + (d.memo ? ' — ' + d.memo : '');
-  if (d.kind === 'transfer') return acctName(d.fromId) + ' ← ' + acctName(d.toId);
+  if (d.kind === 'transfer' || d.kind === 'fund_merge') return acctName(d.fromId) + ' ← ' + acctName(d.toId);
   if (d.repairId && S().repairs[d.repairId]) return S().repairs[d.repairId].quick ? S().repairs[d.repairId].fault : S().repairs[d.repairId].customerName;
   if (d.accountId) return acctName(d.accountId);
   return '';
@@ -3764,7 +3806,7 @@ function docView({ id }) {
     }
     if (d.kind === 'asset_buy' && !d.soldBy) actions.push(h('button.btn.ghost', { onclick: () => openDocForm('asset_sell', { extra: { assetId: d.id } }) }, 'بيع / استبعاد'));
     if (editable) actions.push(h('button.btn.ghost', { onclick: () => (CFG[d.kind] ? go('invoiceForm', { kind: d.kind, editId: d.id }) : openDocForm(d.kind, { initial: editInitial(d), editId: d.id })) }, icon('edit', 18), 'تعديل'));
-    actions.push(h('button.btn.danger', { onclick: () => voidForm(d) }, icon('trash', 18), 'إلغاء'));
+    if (d.kind !== 'fund_merge') actions.push(h('button.btn.danger', { onclick: () => voidForm(d) }, icon('trash', 18), 'إلغاء'));
   }
   const body = d.kind === 'sale' ? saleBody(d) : d.kind === 'purchase' ? purchaseBody(d) : otherBody(d);
   return h('div',
@@ -5106,7 +5148,7 @@ Object.defineProperties(__m, { "cleanPhone": { get: () => cleanPhone, enumerable
 };
 __defs["app/scr_accounts.js"] = function(__m){
 // HM — تبويب الحسابات: العملاء، الموردون، الصناديق والمحافظ، كشوف الحساب.
-const { h, icon, money, fm, KIND_LABEL } = __req("app/dom.js");
+const { h, icon, money, fm, KIND_LABEL, uid } = __req("app/dom.js");
 const { route, go, S, app, ui, render, act, toast, today, sheet, confirmBox } = __req("app/app.js");
 const { openForm, quickAddParty, fundOptions, field, selectEl, plainMoney, moneyInput, moneyOrNull } = __req("app/forms.js");
 const { openDocForm } = __req("app/docforms.js");
@@ -5141,12 +5183,20 @@ function partiesView(role) {
     h('button.fab', { onclick: () => quickAddParty(role, (p) => go('party', { id: p.id, role })) }, icon('plus', 20), supplier ? 'دائن جديد' : 'مدين جديد'));
 }
 
+async function mergeAll() {
+  const name = acctName('1020');
+  const total = Object.values(S().accounts).filter((a) => a.group === 'fund' && a.active).reduce((a, f) => a + f.bal, 0);
+  const yes = await confirmBox(`سيُنقل رصيد كل الصناديق والمحافظ إلى «${name}» ليصبح ${fm(total)}، وتختفي الصناديق الأخرى. السجل القديم يبقى، ولا تراجع عن هذه الخطوة إلا باستعادة نسخة احتياطية.`, { ok: 'اجمع الآن' });
+  if (yes) act((b) => b.mergeFunds('1020', uid()), { success: 'تم جمع الصناديق' });
+}
+
 function fundsView() {
   const funds = Object.values(S().accounts).filter((a) => a.group === 'fund' && a.active).sort((a, b) => (a.id < b.id ? -1 : 1));
   const total = funds.reduce((a, f) => a + f.bal, 0);
   return h('div',
     h('div.kpi.hero', { style: { marginBottom: '12px' } }, h('div.k', 'مجموع الصناديق والمحافظ'), h('div.v', money(total))),
-    h('div.actions', h('button.btn.gold', { onclick: () => openDocForm('transfer') }, 'تحويل بين الحسابات'),
+    funds.length > 1 ? h('button.btn.primary.block', { style: { marginBottom: '8px' }, onclick: mergeAll }, 'جمع الكل في ' + acctName('1020')) : null,
+    h('div.actions', funds.length > 1 ? h('button.btn.gold', { onclick: () => openDocForm('transfer') }, 'تحويل بين الحسابات') : null,
       h('button.btn.ghost', { onclick: () => openForm({ title: 'إضافة صندوق / محفظة', fields: [{ key: 'name', label: 'الاسم', type: 'text', req: true }], submit: (i, k) => app.books.addAccount({ name: i.name, kind: 'fund' }, k), success: 'تمت الإضافة' }) }, icon('plus', 16), 'حساب جديد')),
     h('div.list', ...funds.map((f) => h('button.item', { onclick: () => go('fund', { id: f.id }) }, h('div.item-main', h('b', f.name), h('small', 'حساب ' + f.id)), h('div.item-side', money(f.bal))))));
 }
@@ -5235,7 +5285,7 @@ function fundView({ id }) {
   const led = fundLedger(S(), id, { from });
   return h('div',
     h('div.card.gold', h('div.row.total', h('span', f.name), money(f.bal))),
-    h('div.actions', h('button.btn.gold', { onclick: () => openDocForm('transfer', { initial: { fromId: id } }) }, 'تحويل'),
+    h('div.actions', fundOptions().length > 1 ? h('button.btn.gold', { onclick: () => openDocForm('transfer', { initial: { fromId: id } }) }, 'تحويل') : null,
       h('button.btn.ghost', { onclick: () => reconcile(f) }, 'مراجعة الرصيد'),
       h('button.btn.ghost', { onclick: () => openDocForm('open_fund', { initial: { accountId: id } }) }, 'رصيد افتتاحي'),
       f.system ? null : h('button.btn.ghost', { onclick: () => openForm({ title: 'إعادة تسمية', fields: [{ key: 'name', label: 'الاسم', type: 'text', req: true }], initial: { name: f.name }, submit: (i) => ({ item: app.books.renameAccount(id, i.name) }), success: 'تم' }) }, 'إعادة تسمية')),
