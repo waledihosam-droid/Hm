@@ -735,6 +735,9 @@ const { Tx, newState, upgradeState, bookDate, KIND_PREFIX } = __req("js/core/sto
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const sum = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
 
+/** حصة الفني: ثلث صافي ربح الصيانة (المبلغ − تكلفة القطع)، ولا حصة إن لم يكن هناك ربح. */
+const techThird = (net) => (net > 0 ? Math.round(net / 3) : 0);
+
 class Books {
   constructor(state, opts = {}) {
     this.s = upgradeState(state);
@@ -1645,10 +1648,10 @@ class Books {
     if (credit < 0) fail('OVERPAID', 'المبلغ المدفوع أكبر من المتبقي على العميل');
     const party = job.partyId ? this._party(job.partyId, 'customer') : null;
     if (credit > 0 && !party) fail('DEBT_NEEDS_PARTY', 'ترك مبلغ متبقٍ على العميل يتطلب ربطه بحساب عميل');
-    const comm = nonNegInt(i.commission ?? job.commission ?? 0, 'عمولة الفني');
-    if (comm > 0 && !job.techId) fail('NEEDS_TECH', 'حدد الفني لاحتساب العمولة');
     const extFund = externalCost > 0 ? this._needFund(i.externalPartsAccountId) : null;
     const partsCost = stockCost + externalCost;
+    const comm = i.techThird ? techThird(fee - partsCost) : nonNegInt(i.commission ?? job.commission ?? 0, 'عمولة الفني');
+    if (comm > 0 && !job.techId) fail('NEEDS_TECH', 'حدد الفني لاحتساب العمولة');
     for (const d of deposits) {
       this._set(d, 'consumedBy', doc.id);
       this._link(d, doc.id);
@@ -1676,6 +1679,15 @@ class Books {
     };
   }
 
+  /** فني الصيانة الافتراضي: يُنشأ تلقائياً أول مرة، ويمكن تغيير اسمه من الموظفين. */
+  _technician(opKey) {
+    const e = this.s.employees[this.s.settings.techId];
+    if (e && e.active) return e.id;
+    const made = this.addEmployee({ name: 'فني الصيانة', role: 'فني', baseSalary: 0 }, opKey + ':tech').item;
+    this._set(this.s.settings, 'techId', made.id);
+    return made.id;
+  }
+
   /** صيانة سريعة: نوع العطل + المبلغ، وقطع اختيارية من مخزون الصيانة (تُخصم بتكلفتها). أمر صيانة يُنشأ ويُسلَّم ويُقبض في عملية واحدة ذرية. */
   quickRepair(i, opKey) {
     return this._atomic(() => {
@@ -1685,9 +1697,9 @@ class Books {
       if (!fault) fail('BAD_NAME', 'نوع العطل مطلوب');
       const fee = posInt(i.fee, 'مبلغ الصيانة');
       const date = i.date || this._today();
-      const job = this.createRepair({ customerName: 'زبون', device: '—', fault, fee, date, parts: (i.parts || []).map((x) => ({ productId: this._product(x.productId).id, qty: x.qty })) }, opKey + ':job').item;
+      const job = this.createRepair({ customerName: 'زبون', device: '—', fault, fee, date, parts: (i.parts || []).map((x) => ({ productId: this._product(x.productId).id, qty: x.qty })), techId: i.techThird ? this._technician(opKey) : null }, opKey + ':job').item;
       this._set(job, 'quick', true);
-      return this.deliverRepair({ repairId: job.id, fee, date, payments: [{ accountId: i.accountId, amount: fee }] }, opKey);
+      return this.deliverRepair({ repairId: job.id, fee, date, techThird: !!i.techThird, payments: [{ accountId: i.accountId, amount: fee }] }, opKey);
     });
   }
 
@@ -1941,7 +1953,7 @@ class Books {
   }
 }
 
-Object.defineProperties(__m, { "Books": { get: () => Books, enumerable: true } });
+Object.defineProperties(__m, { "techThird": { get: () => techThird, enumerable: true }, "Books": { get: () => Books, enumerable: true } });
 };
 __defs["js/core/reports.js"] = function(__m){
 // HM — التقارير: كلها دوال نقية تقرأ الحالة (القيود الخام) ولا تعدّل شيئاً.
@@ -3789,10 +3801,12 @@ function otherBody(d) {
     if (pf) add('دخل في', acctName(pf.accountId));
     if (!d.parts.length) add('القطعة', 'بدون قطعة');
     d.parts.forEach((x) => add('القطعة', `${x.name} × ${x.qty}`));
-    if (d.partsCost) { add('تكلفة القطعة', money(d.partsCost, { plain: true })); add('ربح الصيانة', money(d.profit)); }
+    if (d.partsCost) add('تكلفة القطعة', money(d.partsCost, { plain: true }));
+    if (d.commission) add('حصة الفني (الثلث)', money(d.commission, { plain: true }));
+    if (d.partsCost || d.commission) add('ربح المعرض', money(d.profit));
   } else if (d.kind === 'repair_delivery') {
     add('الأجرة', money(d.fee, { plain: true })); add('تكلفة القطع', money(d.partsCost, { plain: true }));
-    if (d.commission) add('عمولة الفني', money(d.commission, { plain: true }));
+    if (d.commission) add('حصة الفني', money(d.commission, { plain: true }));
     if (d.deposit) add('عربون مخصوم', money(d.deposit, { plain: true }));
     add('المدفوع', money(d.paid, { plain: true }));
     if (d.credit) add('دين على العميل', money(d.credit - d.settled, { plain: true }));
@@ -5041,9 +5055,11 @@ __defs["app/scr_repairs.js"] = function(__m){
 const { h, icon, money } = __req("app/dom.js");
 const { route, go, app, S, today, ui, render, defaultFund, periods, periodOf, inPeriod } = __req("app/app.js");
 const { openForm, softMoney, softInt } = __req("app/forms.js");
+const { openDocForm } = __req("app/docforms.js");
+const { techThird } = __req("js/core/engine.js");
 const { docsSorted } = __req("app/scr_docs.js");
 const { groupStock } = __req("app/scr_inventory.js");
-const { repairReport, productView } = __req("js/core/reports.js");
+const { repairReport, productView, employeeStatement } = __req("js/core/reports.js");
 const { productGroup } = __req("js/core/store.js");
 
 const isPart = (p) => productGroup(p) === 'part';
@@ -5054,12 +5070,19 @@ function quickRepairForm() {
     title: 'صيانة جديدة',
     intro: (v) => {
       const p = v.withPart === 'yes' && v.partId && S().products[v.partId];
-      if (!p) return [];
-      const q = softInt(v.partQty); const cost = q * productView(p).avgCost;
-      const profit = (typeof v.fee === 'number' ? v.fee : softMoney(v.fee)) - cost;
-      return [h('div.totals', h('div.row', h('span.mut', 'تكلفة القطعة'), money(cost, { plain: true })),
-        h('div.row', h('span.mut', 'المتوفر بعد الصيانة'), h('b.num', { class: p.qty - q < 0 ? 'neg' : '' }, String(p.qty - q))),
-        h('div.row', h('span.mut', 'ربح الصيانة'), h('b', { class: profit < 0 ? 'neg' : 'pos' }, money(profit, { plain: true }))))];
+      const fee = typeof v.fee === 'number' ? v.fee : softMoney(v.fee);
+      if (!p && !fee) return [];
+      const q = p ? softInt(v.partQty) : 0;
+      const cost = p ? q * productView(p).avgCost : 0;
+      const net = fee - cost;
+      const share = v.tech === 'yes' ? techThird(net) : 0;
+      const row = (l, x, cls) => h('div.row', h('span.mut', l), h('b', { class: cls || '' }, x));
+      return [h('div.totals',
+        p ? row('المتوفر بعد الصيانة', h('span.num', String(p.qty - q)), p.qty - q < 0 ? 'neg' : '') : null,
+        p ? row('تكلفة القطعة', money(cost, { plain: true })) : null,
+        row('صافي الربح', money(net, { plain: true }), net < 0 ? 'neg' : ''),
+        share ? row('حصة الفني (الثلث)', money(share, { plain: true }), 'gold') : null,
+        share ? row('يبقى للمعرض', money(net - share, { plain: true }), 'pos') : null)];
     },
     fields: [
       { key: 'fault', label: 'نوع العطل', type: 'text', req: true },
@@ -5067,12 +5090,25 @@ function quickRepairForm() {
       { key: 'withPart', label: 'القطعة المستخدمة', type: 'choice', options: [{ v: 'no', l: 'بدون قطعة' }, { v: 'yes', l: 'مع قطعة' }] },
       { key: 'partId', label: 'القطعة (من مخزون الصيانة)', type: 'product', req: true, filter: isPart, categoryId: 'C-parts', showCost: true, show: (v) => v.withPart === 'yes' },
       { key: 'partQty', label: 'عدد القطع', type: 'int', req: true, show: (v) => v.withPart === 'yes' },
+      { key: 'tech', label: 'حصة الفني', type: 'choice', options: [{ v: 'yes', l: 'ثلث الربح' }, { v: 'no', l: 'بدون' }] },
       { key: 'accountId', label: 'دخل المبلغ في', type: 'fund', def: defaultFund },
     ],
-    initial: { withPart: 'no', partQty: '1' },
-    submit: (i, k) => app.books.quickRepair({ fault: i.fault, fee: i.fee, accountId: i.accountId, date: today(), parts: i.withPart === 'yes' ? [{ productId: i.partId, qty: i.partQty }] : [] }, k),
+    initial: { withPart: 'no', partQty: '1', tech: 'yes' },
+    submit: (i, k) => app.books.quickRepair({ fault: i.fault, fee: i.fee, techThird: i.tech === 'yes', accountId: i.accountId, date: today(), parts: i.withPart === 'yes' ? [{ productId: i.partId, qty: i.partQty }] : [] }, k),
     success: 'تم تسجيل الصيانة',
   });
+}
+
+/** المستحق للفني الآن وزر الدفع. الدفع من هنا لا يُسجَّل مصروفاً مرة ثانية. */
+function techCard() {
+  const e = S().employees[S().settings.techId];
+  if (!e) return null;
+  const st = employeeStatement(S(), e.id);
+  return h('div.card.gold', { style: { marginTop: '6px' } },
+    h('div.row', h('span', 'المستحق للفني: ' + e.name), h('b.gold', money(st.net, { plain: true }))),
+    h('div.actions',
+      st.net > 0 ? h('button.btn.sm.gold', { onclick: () => openDocForm('salary_payment', { initial: { empId: e.id, amount: st.net } }) }, 'دفع للفني') : null,
+      h('button.btn.sm.ghost', { onclick: () => go('employee', { id: e.id }) }, 'كشف الحساب')));
 }
 
 function jobsView() {
@@ -5082,12 +5118,13 @@ function jobsView() {
   const docs = docsSorted((d) => d.kind === 'repair_delivery' && inPeriod(d, r));
   const row = (d) => h('button.item' + (d.status === 'void' ? '.void' : ''), { onclick: () => go('doc', { id: d.id }) },
     h('div.item-main', h('b', (S().repairs[d.repairId] || {}).fault || 'صيانة'), h('small', `${d.date} • ${d.parts.length ? d.parts.map((p) => `${p.name} × ${p.qty}`).join('، ') : 'بدون قطعة'}`)),
-    h('div.item-side', money(d.fee, { plain: true }), d.status === 'void' ? h('span.badge.bad', 'ملغاة') : d.partsCost ? h('small', 'ربح ', money(d.profit, { plain: true })) : null));
+    h('div.item-side', money(d.fee, { plain: true }), d.status === 'void' ? h('span.badge.bad', 'ملغاة') : d.commission ? h('small', 'الفني ', money(d.commission, { plain: true })) : d.partsCost ? h('small', 'ربح ', money(d.profit, { plain: true })) : null));
   const kpi = (k, v) => h('div.kpi', h('div.k', k), h('div.v', v));
   return h('div',
     h('div.chips', periods().map(([id, l]) => h('button.chip', { class: f === id ? 'on' : '', onclick: () => { ui.repFilter = id; render(); } }, l))),
-    h('div.kpis', { style: { marginTop: '6px' } }, kpi('إيراد الصيانة', money(m.fee, { plain: true })), kpi('عدد الأعمال', h('span.num', String(m.rows.length))),
-      kpi('تكلفة القطع', money(m.partsCost, { plain: true })), kpi('ربح الصيانة', money(m.profit))),
+    techCard(),
+    h('div.kpis', { style: { marginTop: '6px' } }, kpi(`إيراد الصيانة (العدد ${m.rows.length})`, money(m.fee, { plain: true })),
+      kpi('تكلفة القطع', money(m.partsCost, { plain: true })), kpi('حصة الفني', money(m.commission, { plain: true })), kpi('ربح المعرض', money(m.profit))),
     h('div.list', ...(docs.length ? docs.slice(0, 300).map(row) : [h('div.empty', 'لا توجد أعمال صيانة')])),
     h('button.fab', { onclick: quickRepairForm }, icon('plus', 20), 'صيانة جديدة'));
 }
