@@ -667,6 +667,7 @@ const KIND_PREFIX = {
 
 /** يضيف الحسابات الأساسية الناقصة إلى دفتر أُنشئ بإصدار أقدم (رصيدها صفر، فلا يتغير أي رقم). */
 function upgradeState(s) {
+  if (!s.fiscalYears) s.fiscalYears = [];
   for (const [id, name, type, group, normal] of DEFAULT_ACCOUNTS) {
     if (!s.accounts[id]) s.accounts[id] = { id, name, type, group, normal, system: true, active: true, bal: 0 };
   }
@@ -703,6 +704,7 @@ function newState() {
     stockMoves: {},
     tagBal: {},
     ops: {},
+    fiscalYears: [],
   };
 }
 
@@ -933,6 +935,7 @@ class Books {
       if (!input || typeof input !== 'object') fail('BAD_INPUT', 'بيانات غير صالحة');
       const date = input.date || this._today();
       if (!isDate(date)) fail('BAD_DATE', 'تاريخ غير صالح');
+      this._needOpen(date);
       const builder = this['_b_' + kind];
       if (!builder) fail('BAD_KIND', 'نوع عملية غير معروف');
       const id = this._nextId('doc', 'D-');
@@ -1356,6 +1359,48 @@ class Books {
     };
   }
 
+  // — إقفال السنة —
+  // لا يُحذف ولا يُنقل شيء: تُقفل كل العمليات قبل يوم البداية، وتُحسب السنة الجديدة منه.
+  // الأرصدة (مخزون، صناديق، ذمم، أصول) تستمر كما هي، فتصبح أرصدة أول المدة.
+
+  _yearStart() {
+    const y = this.s.fiscalYears;
+    return y.length ? y[y.length - 1].start : '';
+  }
+
+  _needOpen(date) {
+    const st = this._yearStart();
+    if (st && date < st) fail('PERIOD_CLOSED', `هذه العملية من سنة مقفلة (قبل ${st}) ولا يمكن تعديلها أو إلغاؤها`);
+  }
+
+  /** start = أول يوم في السنة الجديدة (اليوم أو قبله). */
+  closeYear({ start } = {}, opKey) {
+    return this._atomic(() => {
+      const dup = this._seen(opKey);
+      if (dup) return { item: this.s.settings, duplicate: true };
+      if (!isDate(start)) fail('BAD_DATE', 'تاريخ غير صالح');
+      if (start > this._today()) fail('BAD_DATE', 'لا يمكن أن تبدأ السنة الجديدة في يوم لم يأتِ بعد');
+      const prev = this._yearStart();
+      const dates = Object.values(this.s.docs).map((d) => d.date).filter((d) => d < start && (!prev || d >= prev)).sort();
+      if (!dates.length) fail('NOTHING_TO_CLOSE', 'لا توجد عمليات قبل هذا اليوم لإقفالها');
+      this._set(this.s, 'fiscalYears', [...this.s.fiscalYears, { from: prev || dates[0], start, closedAt: this.now().toISOString() }]);
+      this._set(this.s.ops, opKey, { coll: 'accounts', id: '3000' });
+      return { item: this.s.settings, duplicate: false };
+    });
+  }
+
+  /** يفتح آخر سنة مقفلة من جديد. */
+  reopenYear(opKey) {
+    return this._atomic(() => {
+      const dup = this._seen(opKey);
+      if (dup) return { item: this.s.settings, duplicate: true };
+      if (!this.s.fiscalYears.length) fail('NO_CHANGE', 'لا توجد سنة مقفلة');
+      this._set(this.s, 'fiscalYears', this.s.fiscalYears.slice(0, -1));
+      this._set(this.s.ops, opKey, { coll: 'accounts', id: '3000' });
+      return { item: this.s.settings, duplicate: false };
+    });
+  }
+
   /** يجمع كل الصناديق والمحافظ في صندوق واحد: قيد تحويل لكل رصيد، ثم إخفاء الباقي (السجل القديم يبقى). */
   mergeFunds(targetId, opKey) {
     return this._atomic(() => {
@@ -1657,6 +1702,7 @@ class Books {
 
   _void(doc, reason) {
     if (doc.status !== 'active') fail('NOT_ACTIVE', 'العملية ملغاة مسبقاً');
+    this._needOpen(doc.date);
     const live = doc.children.map((id) => this.s.docs[id]).filter((c) => c && c.status === 'active');
     if (live.length) {
       const nums = [...new Set(live.map((c) => c.number))];
@@ -1884,344 +1930,6 @@ class Books {
 }
 
 Object.defineProperties(__m, { "Books": { get: () => Books, enumerable: true } });
-};
-__defs["app/db.js"] = function(__m){
-// HM — التخزين المحلي (IndexedDB). اسم القاعدة فريد لأن كل مواقع github.io لنفس الحساب تشترك في نفس "الأصل".
-const DB_NAME = 'hm-accounting-v1';
-const STORE = 'kv';
-let dbp = null;
-
-function open() {
-  if (dbp) return dbp;
-  dbp = new Promise((res, rej) => {
-    const r = indexedDB.open(DB_NAME, 1);
-    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(STORE)) r.result.createObjectStore(STORE); };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => { dbp = null; rej(r.error); };
-    r.onblocked = () => rej(new Error('IndexedDB blocked'));
-  });
-  return dbp;
-}
-
-function tx(mode, fn) {
-  return open().then((db) => new Promise((res, rej) => {
-    const t = db.transaction(STORE, mode);
-    const st = t.objectStore(STORE);
-    let out;
-    const req = fn(st);
-    if (req) req.onsuccess = () => { out = req.result; };
-    t.oncomplete = () => res(out);
-    t.onerror = () => rej(t.error);
-    t.onabort = () => rej(t.error || new Error('tx aborted'));
-  }));
-}
-
-const kvGet = (k) => tx('readonly', (s) => s.get(k));
-const kvSet = (k, v) => tx('readwrite', (s) => s.put(v, k));
-const kvDel = (k) => tx('readwrite', (s) => s.delete(k));
-const kvKeys = () => tx('readonly', (s) => s.getAllKeys());
-
-async function requestPersistence() {
-  try {
-    if (navigator.storage && navigator.storage.persist) return await navigator.storage.persist();
-  } catch { /* ignore */ }
-  return false;
-}
-
-Object.defineProperties(__m, { "kvGet": { get: () => kvGet, enumerable: true }, "kvSet": { get: () => kvSet, enumerable: true }, "kvDel": { get: () => kvDel, enumerable: true }, "kvKeys": { get: () => kvKeys, enumerable: true }, "requestPersistence": { get: () => requestPersistence, enumerable: true } });
-};
-__defs["app/app.js"] = function(__m){
-// HM — قلب التطبيق: الحالة، الحفظ، التنقل، النوافذ، الرسائل، وتنفيذ العمليات بأمان.
-const { Books } = __req("js/core/engine.js");
-const { audit } = __req("js/core/audit.js");
-const { newState } = __req("js/core/store.js");
-const { HMError, localDate } = __req("js/core/util.js");
-const { h, clear, icon } = __req("app/dom.js");
-const { kvGet, kvSet, kvDel, kvKeys, requestPersistence } = __req("app/db.js");
-
-const app = {
-  books: null,
-  routes: {},
-  stack: [],
-  tab: 'home',
-  rev: 0,
-  persisted: false,
-  saveError: null,
-  auditError: null,
-  meta: {}, // lastBackupAt, ...
-};
-
-const ui = { salesFilter: 'month', purFilter: 'month', purQ: '', invSeg: 'now', cat: '', q: '', repFilter: 'month', repSeg: 'jobs', partyAll: false };
-const S = () => app.books.s;
-const today = () => localDate(new Date());
-/** الصندوق الافتراضي لكل العمليات: بنك القدس (1020). يعود للنقد (1010) أو لأول صندوق فعّال فقط إن لم يكن متاحاً. */
-const defaultFund = () => {
-  const ac = S().accounts;
-  const ok = (id) => ac[id] && ac[id].group === 'fund' && ac[id].active;
-  const want = S().settings.defaultFund || '1020';
-  if (ok(want)) return want;
-  if (ok('1020')) return '1020';
-  if (ok('1010')) return '1010';
-  return (Object.values(ac).find((a) => a.group === 'fund' && a.active) || {}).id || '1010';
-};
-
-// ───────────────────────── الحفظ ─────────────────────────
-
-let chain = Promise.resolve();
-let lastSnapDay = null;
-
-/** يكتب الحالة الحالية كاملة. العمليات المتزامنة تُسلسَل، والكتابة الأخيرة هي الأحدث دائماً. */
-function persist() {
-  const job = chain.then(async () => {
-    try {
-      app.rev += 1;
-      await kvSet('state', { rev: app.rev, savedAt: new Date().toISOString(), state: app.books.s });
-      const day = today();
-      if (lastSnapDay !== day) {
-        await kvSet('snap-' + day, { rev: app.rev, savedAt: new Date().toISOString(), state: app.books.s });
-        lastSnapDay = day;
-        const snaps = (await kvKeys()).filter((k) => String(k).startsWith('snap-')).sort();
-        for (const k of snaps.slice(0, Math.max(0, snaps.length - 7))) await kvDel(k);
-      }
-      app.saveError = null;
-    } catch (e) {
-      app.saveError = e && e.message ? e.message : 'خطأ غير معروف';
-      throw e;
-    }
-  });
-  chain = job.catch(() => {});
-  return job;
-}
-
-async function saveMeta() { await kvSet('meta', app.meta); }
-
-function runAudit() {
-  const r = audit(app.books.s);
-  app.auditError = r.ok ? null : r.errors[0];
-  return r;
-}
-
-function setState(state) {
-  app.books = new Books(state);
-}
-
-// ───────────────────────── تنفيذ عملية بأمان ─────────────────────────
-
-let busy = false;
-
-/**
- * ينفّذ دالة على المحرك (ذرّياً)، ثم يحفظ على الجهاز، ثم يحدّث الشاشة.
- * أي خطأ محاسبي يظهر رسالة واضحة ولا يتغير شيء.
- */
-async function act(fn, { success, quiet } = {}) {
-  if (busy) return null;
-  busy = true;
-  try {
-    const r = fn(app.books);
-    try {
-      await persist();
-    } catch {
-      toast('تعذر الحفظ على الجهاز! صدّر نسخة احتياطية الآن.', 'err', 8000);
-    }
-    runAudit();
-    if (r && r.duplicate) toast('هذه العملية سُجّلت سابقاً (لم تتكرر)', 'warn');
-    else if (success && !quiet) toast(success, 'ok');
-    if (r && r.warnings && r.warnings.length) toast(r.warnings.join(' • '), 'warn', 5000);
-    render();
-    return r === undefined ? true : r;
-  } catch (e) {
-    if (e instanceof HMError) toast(e.message, 'err', 5000);
-    else { console.error(e); toast('خطأ غير متوقع: ' + (e && e.message), 'err', 6000); }
-    return null;
-  } finally {
-    busy = false;
-  }
-}
-
-// ───────────────────────── الرسائل ─────────────────────────
-
-let toastTimer;
-function toast(msg, kind = 'ok', ms = 2600) {
-  const root = document.getElementById('toast');
-  if (!root) return;
-  clear(root);
-  root.append(h('div.toast.' + kind, msg));
-  root.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => root.classList.remove('show'), ms);
-}
-
-// ───────────────────────── النوافذ السفلية ─────────────────────────
-
-const sheets = [];
-
-function sheet({ title, body, wide }) {
-  const root = document.getElementById('overlay');
-  const el = h('div.sheet-wrap', { onclick: (e) => { if (e.target === el) api.close(); } },
-    h('div.sheet' + (wide ? '.wide' : ''), { role: 'dialog' },
-      h('div.sheet-head', h('b', title), h('button.icon-btn', { 'aria-label': 'إغلاق', onclick: () => api.close() }, icon('close', 20))),
-      h('div.sheet-body', body)));
-  const api = {
-    el,
-    close() {
-      const i = sheets.indexOf(api);
-      if (i < 0) return;
-      sheets.splice(i, 1);
-      el.remove();
-    },
-  };
-  sheets.push(api);
-  root.append(el);
-  return api;
-}
-
-function closeAllSheets() { while (sheets.length) sheets[sheets.length - 1].close(); }
-
-function confirmBox(message, { ok = 'تأكيد', danger = false } = {}) {
-  return new Promise((res) => {
-    let done = false;
-    const fin = (v) => { if (!done) { done = true; s.close(); res(v); } };
-    const s = sheet({
-      title: 'تأكيد',
-      body: h('div', h('p.confirm-msg', message),
-        h('div.btn-row',
-          h('button.btn.' + (danger ? 'danger' : 'primary'), { onclick: () => fin(true) }, ok),
-          h('button.btn.ghost', { onclick: () => fin(false) }, 'إلغاء'))),
-    });
-    // الإغلاق بالرجوع = إلغاء
-    const mo = new MutationObserver(() => { if (!s.el.isConnected) { mo.disconnect(); if (!done) { done = true; res(false); } } });
-    mo.observe(document.getElementById('overlay'), { childList: true });
-  });
-}
-
-// ───────────────────────── التنقل ─────────────────────────
-
-function route(name, def) { app.routes[name] = def; }
-
-function go(name, params = {}) {
-  saveScroll();
-  app.stack.push({ name, params, scroll: 0 });
-  render(true);
-}
-
-function replace(name, params = {}) {
-  app.stack[app.stack.length - 1] = { name, params, scroll: 0 };
-  render(true);
-}
-
-function back() {
-  if (sheets.length) { sheets[sheets.length - 1].close(); return; }
-  if (app.stack.length > 1) { app.stack.pop(); render(false); }
-}
-
-/** حارس زر الرجوع: دائماً يوجد سجل «خلفي» واحد؛ عند الرجوع نُعيد وضعه ونتصرف داخل التطبيق فقط. */
-function initHistory() {
-  try { history.replaceState({ hm: 0 }, ''); history.pushState({ hm: 1 }, ''); } catch { /* ignore */ }
-}
-
-function tab(name) {
-  closeAllSheets();
-  app.tab = name;
-  app.stack = [{ name, params: {}, scroll: 0 }];
-  render(true);
-}
-
-function saveScroll() {
-  const m = document.getElementById('main');
-  const top = app.stack[app.stack.length - 1];
-  if (m && top) top.scroll = m.scrollTop;
-}
-
-window.addEventListener('popstate', () => {
-  try { history.pushState({ hm: 1 }, ''); } catch { /* ignore */ }
-  back();
-});
-
-const TABS = [
-  ['home', 'الرئيسية', 'home'],
-  ['sales', 'المبيعات', 'sales'],
-  ['purchases', 'المشتريات', 'cart'],
-  ['inventory', 'المخزون', 'box'],
-  ['more', 'المزيد', 'more'],
-];
-
-let lastKey = '';
-function render(resetScroll) {
-  const root = document.getElementById('app');
-  if (!root || !app.books) return;
-  const top = app.stack[app.stack.length - 1] || { name: 'home', params: {} };
-  const def = app.routes[top.name];
-  const main = document.getElementById('main');
-  const prevScroll = main ? main.scrollTop : 0;
-  const key = top.name + JSON.stringify(top.params);
-  let view;
-  try {
-    view = def.view(top.params);
-  } catch (e) {
-    console.error(e);
-    view = h('div.card.err', 'تعذر عرض الشاشة: ' + e.message);
-  }
-  const title = typeof def.title === 'function' ? def.title(top.params) : def.title;
-  const isRoot = app.stack.length <= 1;
-
-  clear(root);
-  root.append(
-    h('header.top',
-      isRoot ? h('div.logo', { role: 'img', 'aria-label': 'حسام موبايل' }) : h('button.icon-btn.back', { 'aria-label': 'رجوع', onclick: back }, icon('back', 22)),
-      h('div.top-title', title || 'HM'),
-      def.action ? def.action(top.params) : h('span.top-spacer')),
-    banners(),
-    h('main#main', view),
-    h('nav.nav', TABS.map(([id, label, ic]) => h('button.nav-item', { class: app.tab === id ? 'on' : '', onclick: () => tab(id) }, icon(ic, 24), h('span', label)))),
-  );
-  const m = document.getElementById('main');
-  if (resetScroll) m.scrollTop = top.scroll || 0;
-  else m.scrollTop = key === lastKey ? prevScroll : (top.scroll || 0);
-  lastKey = key;
-}
-
-function banners() {
-  const out = [];
-  if (app.auditError) out.push(h('div.banner.err', '⚠ الفحص المحاسبي وجد خطأ: ' + app.auditError + ' — صدّر نسخة احتياطية وراسلني فوراً.'));
-  if (app.saveError) out.push(h('div.banner.err', '⚠ تعذر الحفظ على الجهاز (' + app.saveError + '). صدّر نسخة احتياطية الآن.'));
-  return out;
-}
-
-// ───────────────────────── تحميل الحالة ─────────────────────────
-
-async function loadSaved() {
-  app.persisted = await requestPersistence();
-  app.meta = (await kvGet('meta')) || {};
-  const rec = await kvGet('state');
-  return rec || null;
-}
-
-async function listSnapshots() {
-  const keys = (await kvKeys()).filter((k) => /^(snap|pre)-/.test(String(k))).sort().reverse();
-  const out = [];
-  for (const k of keys) { const r = await kvGet(k); out.push({ key: k, savedAt: r.savedAt, rev: r.rev, state: r.state }); }
-  return out;
-}
-
-async function freshStart(ownerName) {
-  const b = Books.create();
-  b.s.settings.ownerName = ownerName || b.s.settings.ownerName;
-  app.books = b;
-  app.rev = 0;
-  await persist();
-  runAudit();
-}
-
-async function adoptState(state, rev) {
-  app.books = new Books(state);
-  app.rev = rev || 0;
-  await persist();
-  runAudit();
-}
-
-
-
-Object.defineProperties(__m, { "newState": { get: () => newState, enumerable: true }, "app": { get: () => app, enumerable: true }, "ui": { get: () => ui, enumerable: true }, "S": { get: () => S, enumerable: true }, "today": { get: () => today, enumerable: true }, "defaultFund": { get: () => defaultFund, enumerable: true }, "persist": { get: () => persist, enumerable: true }, "saveMeta": { get: () => saveMeta, enumerable: true }, "runAudit": { get: () => runAudit, enumerable: true }, "setState": { get: () => setState, enumerable: true }, "act": { get: () => act, enumerable: true }, "toast": { get: () => toast, enumerable: true }, "sheet": { get: () => sheet, enumerable: true }, "closeAllSheets": { get: () => closeAllSheets, enumerable: true }, "confirmBox": { get: () => confirmBox, enumerable: true }, "route": { get: () => route, enumerable: true }, "go": { get: () => go, enumerable: true }, "replace": { get: () => replace, enumerable: true }, "back": { get: () => back, enumerable: true }, "initHistory": { get: () => initHistory, enumerable: true }, "tab": { get: () => tab, enumerable: true }, "render": { get: () => render, enumerable: true }, "loadSaved": { get: () => loadSaved, enumerable: true }, "listSnapshots": { get: () => listSnapshots, enumerable: true }, "freshStart": { get: () => freshStart, enumerable: true }, "adoptState": { get: () => adoptState, enumerable: true } });
 };
 __defs["js/core/reports.js"] = function(__m){
 // HM — التقارير: كلها دوال نقية تقرأ الحالة (القيود الخام) ولا تعدّل شيئاً.
@@ -2499,16 +2207,36 @@ function repairReport(s, { from, to } = {}) {
   };
 }
 
+const later = (a, b) => (b > a ? b : a);
+/** أول يوم في السنة المالية الحالية، أو '' إن لم تُقفل سنة بعد. */
+const yearStart = (s) => (s.fiscalYears && s.fiscalYears.length ? s.fiscalYears[s.fiscalYears.length - 1].start : '');
+/** الشهر ضمن السنة الحالية فقط: لا يخلط أيام السنة المقفلة. */
+function openMonth(s, ym) {
+  const r = monthRange(ym);
+  return { from: later(r.from, yearStart(s)), to: r.to };
+}
+/** ملخص سنة أو جزء منها، وأرصدة آخر يوم فيها. */
+function yearSummary(s, from, to) {
+  const is = incomeStatement(s, { from, to });
+  const bs = balanceSheet(s, { asOf: to });
+  let qty = 0;
+  for (const m of Object.values(s.stockMoves)) if (m.date <= to) qty += m.dQty;
+  const t = accountTotals(s, { to });
+  const bal = (id) => balanceOf(s, t, id);
+  return { sales: is.netSales, repairs: is.repairRevenue, netProfit: is.netProfit, drawings: is.personalDrawings, equity: bs.equity, stockQty: qty, stockValue: bal('1300'),
+    funds: sum(Object.values(s.accounts).filter((a) => a.group === 'fund').map((a) => bal(a.id))), owedToMe: bal('1200'), owedByMe: bal('2100') };
+}
+
 /** لوحة التحكم الرئيسية. */
 function dashboard(s, today) {
   const month = monthOf(today);
-  const { from, to } = monthRange(month);
+  const { from, to } = openMonth(s, month);
   const day = incomeStatement(s, { from: today, to: today });
   const mon = incomeStatement(s, { from, to });
   const all = incomeStatement(s, {});
   const bs = balanceSheet(s, {});
   const funds = fundBalances(s);
-  const days = salesByDay(s, { from: addDays(today, -29), to: today });
+  const days = salesByDay(s, { from: later(addDays(today, -29), yearStart(s)), to: today });
   const months = salesByMonth(s, {});
   return {
     capital: bs.capital,
@@ -2541,10 +2269,11 @@ const MOVE_COL = {
 function stockSummary(s) {
   const out = {};
   const blank = () => ({ opening: 0, openingValue: 0, bought: 0, returnedToSupplier: 0, sold: 0, returned: 0, usedInRepair: 0, adjusted: 0, current: 0 });
+  const start = yearStart(s); // بعد إقفال سنة: كل ما قبلها يصبح «أول المدة»
   for (const id of Object.keys(s.products)) out[id] = blank();
   for (const m of Object.values(s.stockMoves)) {
     const r = out[m.productId];
-    const col = MOVE_COL[s.docs[m.docId].kind];
+    const col = m.date < start ? 'opening' : MOVE_COL[s.docs[m.docId].kind];
     r[col] += m.dQty;
     if (col === 'opening') r.openingValue += m.dValue;
     r.current += m.dQty;
@@ -2570,7 +2299,358 @@ function salesSummary(s, { from, to } = {}) {
   return { gross, returns, net: gross - returns, profit, count };
 }
 
-Object.defineProperties(__m, { "accountTotals": { get: () => accountTotals, enumerable: true }, "trialBalance": { get: () => trialBalance, enumerable: true }, "incomeStatement": { get: () => incomeStatement, enumerable: true }, "balanceSheet": { get: () => balanceSheet, enumerable: true }, "profitSeries": { get: () => profitSeries, enumerable: true }, "salesByDay": { get: () => salesByDay, enumerable: true }, "salesByMonth": { get: () => salesByMonth, enumerable: true }, "fundBalances": { get: () => fundBalances, enumerable: true }, "productView": { get: () => productView, enumerable: true }, "inventoryReport": { get: () => inventoryReport, enumerable: true }, "debts": { get: () => debts, enumerable: true }, "partyStatement": { get: () => partyStatement, enumerable: true }, "employeeStatement": { get: () => employeeStatement, enumerable: true }, "fundLedger": { get: () => fundLedger, enumerable: true }, "cashFlow": { get: () => cashFlow, enumerable: true }, "purchasesReport": { get: () => purchasesReport, enumerable: true }, "expensesReport": { get: () => expensesReport, enumerable: true }, "repairReport": { get: () => repairReport, enumerable: true }, "dashboard": { get: () => dashboard, enumerable: true }, "stockSummary": { get: () => stockSummary, enumerable: true }, "fixedAssets": { get: () => fixedAssets, enumerable: true }, "salesSummary": { get: () => salesSummary, enumerable: true } });
+Object.defineProperties(__m, { "accountTotals": { get: () => accountTotals, enumerable: true }, "trialBalance": { get: () => trialBalance, enumerable: true }, "incomeStatement": { get: () => incomeStatement, enumerable: true }, "balanceSheet": { get: () => balanceSheet, enumerable: true }, "profitSeries": { get: () => profitSeries, enumerable: true }, "salesByDay": { get: () => salesByDay, enumerable: true }, "salesByMonth": { get: () => salesByMonth, enumerable: true }, "fundBalances": { get: () => fundBalances, enumerable: true }, "productView": { get: () => productView, enumerable: true }, "inventoryReport": { get: () => inventoryReport, enumerable: true }, "debts": { get: () => debts, enumerable: true }, "partyStatement": { get: () => partyStatement, enumerable: true }, "employeeStatement": { get: () => employeeStatement, enumerable: true }, "fundLedger": { get: () => fundLedger, enumerable: true }, "cashFlow": { get: () => cashFlow, enumerable: true }, "purchasesReport": { get: () => purchasesReport, enumerable: true }, "expensesReport": { get: () => expensesReport, enumerable: true }, "repairReport": { get: () => repairReport, enumerable: true }, "yearStart": { get: () => yearStart, enumerable: true }, "openMonth": { get: () => openMonth, enumerable: true }, "yearSummary": { get: () => yearSummary, enumerable: true }, "dashboard": { get: () => dashboard, enumerable: true }, "stockSummary": { get: () => stockSummary, enumerable: true }, "fixedAssets": { get: () => fixedAssets, enumerable: true }, "salesSummary": { get: () => salesSummary, enumerable: true } });
+};
+__defs["app/db.js"] = function(__m){
+// HM — التخزين المحلي (IndexedDB). اسم القاعدة فريد لأن كل مواقع github.io لنفس الحساب تشترك في نفس "الأصل".
+const DB_NAME = 'hm-accounting-v1';
+const STORE = 'kv';
+let dbp = null;
+
+function open() {
+  if (dbp) return dbp;
+  dbp = new Promise((res, rej) => {
+    const r = indexedDB.open(DB_NAME, 1);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(STORE)) r.result.createObjectStore(STORE); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => { dbp = null; rej(r.error); };
+    r.onblocked = () => rej(new Error('IndexedDB blocked'));
+  });
+  return dbp;
+}
+
+function tx(mode, fn) {
+  return open().then((db) => new Promise((res, rej) => {
+    const t = db.transaction(STORE, mode);
+    const st = t.objectStore(STORE);
+    let out;
+    const req = fn(st);
+    if (req) req.onsuccess = () => { out = req.result; };
+    t.oncomplete = () => res(out);
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error || new Error('tx aborted'));
+  }));
+}
+
+const kvGet = (k) => tx('readonly', (s) => s.get(k));
+const kvSet = (k, v) => tx('readwrite', (s) => s.put(v, k));
+const kvDel = (k) => tx('readwrite', (s) => s.delete(k));
+const kvKeys = () => tx('readonly', (s) => s.getAllKeys());
+
+async function requestPersistence() {
+  try {
+    if (navigator.storage && navigator.storage.persist) return await navigator.storage.persist();
+  } catch { /* ignore */ }
+  return false;
+}
+
+Object.defineProperties(__m, { "kvGet": { get: () => kvGet, enumerable: true }, "kvSet": { get: () => kvSet, enumerable: true }, "kvDel": { get: () => kvDel, enumerable: true }, "kvKeys": { get: () => kvKeys, enumerable: true }, "requestPersistence": { get: () => requestPersistence, enumerable: true } });
+};
+__defs["app/app.js"] = function(__m){
+// HM — قلب التطبيق: الحالة، الحفظ، التنقل، النوافذ، الرسائل، وتنفيذ العمليات بأمان.
+const { Books } = __req("js/core/engine.js");
+const { audit } = __req("js/core/audit.js");
+const { newState } = __req("js/core/store.js");
+const { HMError, addDays, localDate, monthOf } = __req("js/core/util.js");
+const { yearStart, openMonth } = __req("js/core/reports.js");
+const { h, clear, icon } = __req("app/dom.js");
+const { kvGet, kvSet, kvDel, kvKeys, requestPersistence } = __req("app/db.js");
+
+const app = {
+  books: null,
+  routes: {},
+  stack: [],
+  tab: 'home',
+  rev: 0,
+  persisted: false,
+  saveError: null,
+  auditError: null,
+  meta: {}, // lastBackupAt, ...
+};
+
+const ui = { salesFilter: 'month', purFilter: 'month', purQ: '', invSeg: 'now', cat: '', q: '', repFilter: 'month', repSeg: 'jobs', partyAll: false };
+const S = () => app.books.s;
+const today = () => localDate(new Date());
+/** فلاتر الفترة المشتركة. بعد إقفال سنة تعرض القوائم السنة الحالية، والقديم تحت «سنوات سابقة». */
+const periods = () => [['today', 'اليوم'], ['month', 'هذا الشهر'], ['all', yearStart(S()) ? 'هذه السنة' : 'الكل'], ...(yearStart(S()) ? [['old', 'سنوات سابقة']] : [])];
+function periodOf(f) {
+  const st = yearStart(S());
+  if (f === 'today') return { from: today(), to: today() };
+  if (f === 'month') return openMonth(S(), monthOf(today()));
+  if (f === 'old' && st) return { to: addDays(st, -1) };
+  if (f === 'debt') return {};
+  return st ? { from: st } : {};
+}
+const inPeriod = (d, r) => (!r.from || d.date >= r.from) && (!r.to || d.date <= r.to);
+
+/** الصندوق الافتراضي لكل العمليات: بنك القدس (1020). يعود للنقد (1010) أو لأول صندوق فعّال فقط إن لم يكن متاحاً. */
+const defaultFund = () => {
+  const ac = S().accounts;
+  const ok = (id) => ac[id] && ac[id].group === 'fund' && ac[id].active;
+  const want = S().settings.defaultFund || '1020';
+  if (ok(want)) return want;
+  if (ok('1020')) return '1020';
+  if (ok('1010')) return '1010';
+  return (Object.values(ac).find((a) => a.group === 'fund' && a.active) || {}).id || '1010';
+};
+
+// ───────────────────────── الحفظ ─────────────────────────
+
+let chain = Promise.resolve();
+let lastSnapDay = null;
+
+/** يكتب الحالة الحالية كاملة. العمليات المتزامنة تُسلسَل، والكتابة الأخيرة هي الأحدث دائماً. */
+function persist() {
+  const job = chain.then(async () => {
+    try {
+      app.rev += 1;
+      await kvSet('state', { rev: app.rev, savedAt: new Date().toISOString(), state: app.books.s });
+      const day = today();
+      if (lastSnapDay !== day) {
+        await kvSet('snap-' + day, { rev: app.rev, savedAt: new Date().toISOString(), state: app.books.s });
+        lastSnapDay = day;
+        const snaps = (await kvKeys()).filter((k) => String(k).startsWith('snap-')).sort();
+        for (const k of snaps.slice(0, Math.max(0, snaps.length - 7))) await kvDel(k);
+      }
+      app.saveError = null;
+    } catch (e) {
+      app.saveError = e && e.message ? e.message : 'خطأ غير معروف';
+      throw e;
+    }
+  });
+  chain = job.catch(() => {});
+  return job;
+}
+
+async function saveMeta() { await kvSet('meta', app.meta); }
+
+function runAudit() {
+  const r = audit(app.books.s);
+  app.auditError = r.ok ? null : r.errors[0];
+  return r;
+}
+
+function setState(state) {
+  app.books = new Books(state);
+}
+
+// ───────────────────────── تنفيذ عملية بأمان ─────────────────────────
+
+let busy = false;
+
+/**
+ * ينفّذ دالة على المحرك (ذرّياً)، ثم يحفظ على الجهاز، ثم يحدّث الشاشة.
+ * أي خطأ محاسبي يظهر رسالة واضحة ولا يتغير شيء.
+ */
+async function act(fn, { success, quiet } = {}) {
+  if (busy) return null;
+  busy = true;
+  try {
+    const r = fn(app.books);
+    try {
+      await persist();
+    } catch {
+      toast('تعذر الحفظ على الجهاز! صدّر نسخة احتياطية الآن.', 'err', 8000);
+    }
+    runAudit();
+    if (r && r.duplicate) toast('هذه العملية سُجّلت سابقاً (لم تتكرر)', 'warn');
+    else if (success && !quiet) toast(success, 'ok');
+    if (r && r.warnings && r.warnings.length) toast(r.warnings.join(' • '), 'warn', 5000);
+    render();
+    return r === undefined ? true : r;
+  } catch (e) {
+    if (e instanceof HMError) toast(e.message, 'err', 5000);
+    else { console.error(e); toast('خطأ غير متوقع: ' + (e && e.message), 'err', 6000); }
+    return null;
+  } finally {
+    busy = false;
+  }
+}
+
+// ───────────────────────── الرسائل ─────────────────────────
+
+let toastTimer;
+function toast(msg, kind = 'ok', ms = 2600) {
+  const root = document.getElementById('toast');
+  if (!root) return;
+  clear(root);
+  root.append(h('div.toast.' + kind, msg));
+  root.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => root.classList.remove('show'), ms);
+}
+
+// ───────────────────────── النوافذ السفلية ─────────────────────────
+
+const sheets = [];
+
+function sheet({ title, body, wide }) {
+  const root = document.getElementById('overlay');
+  const el = h('div.sheet-wrap', { onclick: (e) => { if (e.target === el) api.close(); } },
+    h('div.sheet' + (wide ? '.wide' : ''), { role: 'dialog' },
+      h('div.sheet-head', h('b', title), h('button.icon-btn', { 'aria-label': 'إغلاق', onclick: () => api.close() }, icon('close', 20))),
+      h('div.sheet-body', body)));
+  const api = {
+    el,
+    close() {
+      const i = sheets.indexOf(api);
+      if (i < 0) return;
+      sheets.splice(i, 1);
+      el.remove();
+    },
+  };
+  sheets.push(api);
+  root.append(el);
+  return api;
+}
+
+function closeAllSheets() { while (sheets.length) sheets[sheets.length - 1].close(); }
+
+function confirmBox(message, { ok = 'تأكيد', danger = false } = {}) {
+  return new Promise((res) => {
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; s.close(); res(v); } };
+    const s = sheet({
+      title: 'تأكيد',
+      body: h('div', h('p.confirm-msg', message),
+        h('div.btn-row',
+          h('button.btn.' + (danger ? 'danger' : 'primary'), { onclick: () => fin(true) }, ok),
+          h('button.btn.ghost', { onclick: () => fin(false) }, 'إلغاء'))),
+    });
+    // الإغلاق بالرجوع = إلغاء
+    const mo = new MutationObserver(() => { if (!s.el.isConnected) { mo.disconnect(); if (!done) { done = true; res(false); } } });
+    mo.observe(document.getElementById('overlay'), { childList: true });
+  });
+}
+
+// ───────────────────────── التنقل ─────────────────────────
+
+function route(name, def) { app.routes[name] = def; }
+
+function go(name, params = {}) {
+  saveScroll();
+  app.stack.push({ name, params, scroll: 0 });
+  render(true);
+}
+
+function replace(name, params = {}) {
+  app.stack[app.stack.length - 1] = { name, params, scroll: 0 };
+  render(true);
+}
+
+function back() {
+  if (sheets.length) { sheets[sheets.length - 1].close(); return; }
+  if (app.stack.length > 1) { app.stack.pop(); render(false); }
+}
+
+/** حارس زر الرجوع: دائماً يوجد سجل «خلفي» واحد؛ عند الرجوع نُعيد وضعه ونتصرف داخل التطبيق فقط. */
+function initHistory() {
+  try { history.replaceState({ hm: 0 }, ''); history.pushState({ hm: 1 }, ''); } catch { /* ignore */ }
+}
+
+function tab(name) {
+  closeAllSheets();
+  app.tab = name;
+  app.stack = [{ name, params: {}, scroll: 0 }];
+  render(true);
+}
+
+function saveScroll() {
+  const m = document.getElementById('main');
+  const top = app.stack[app.stack.length - 1];
+  if (m && top) top.scroll = m.scrollTop;
+}
+
+window.addEventListener('popstate', () => {
+  try { history.pushState({ hm: 1 }, ''); } catch { /* ignore */ }
+  back();
+});
+
+const TABS = [
+  ['home', 'الرئيسية', 'home'],
+  ['sales', 'المبيعات', 'sales'],
+  ['purchases', 'المشتريات', 'cart'],
+  ['inventory', 'المخزون', 'box'],
+  ['more', 'المزيد', 'more'],
+];
+
+let lastKey = '';
+function render(resetScroll) {
+  const root = document.getElementById('app');
+  if (!root || !app.books) return;
+  const top = app.stack[app.stack.length - 1] || { name: 'home', params: {} };
+  const def = app.routes[top.name];
+  const main = document.getElementById('main');
+  const prevScroll = main ? main.scrollTop : 0;
+  const key = top.name + JSON.stringify(top.params);
+  let view;
+  try {
+    view = def.view(top.params);
+  } catch (e) {
+    console.error(e);
+    view = h('div.card.err', 'تعذر عرض الشاشة: ' + e.message);
+  }
+  const title = typeof def.title === 'function' ? def.title(top.params) : def.title;
+  const isRoot = app.stack.length <= 1;
+
+  clear(root);
+  root.append(
+    h('header.top',
+      isRoot ? h('div.logo', { role: 'img', 'aria-label': 'حسام موبايل' }) : h('button.icon-btn.back', { 'aria-label': 'رجوع', onclick: back }, icon('back', 22)),
+      h('div.top-title', title || 'HM'),
+      def.action ? def.action(top.params) : h('span.top-spacer')),
+    banners(),
+    h('main#main', view),
+    h('nav.nav', TABS.map(([id, label, ic]) => h('button.nav-item', { class: app.tab === id ? 'on' : '', onclick: () => tab(id) }, icon(ic, 24), h('span', label)))),
+  );
+  const m = document.getElementById('main');
+  if (resetScroll) m.scrollTop = top.scroll || 0;
+  else m.scrollTop = key === lastKey ? prevScroll : (top.scroll || 0);
+  lastKey = key;
+}
+
+function banners() {
+  const out = [];
+  if (app.auditError) out.push(h('div.banner.err', '⚠ الفحص المحاسبي وجد خطأ: ' + app.auditError + ' — صدّر نسخة احتياطية وراسلني فوراً.'));
+  if (app.saveError) out.push(h('div.banner.err', '⚠ تعذر الحفظ على الجهاز (' + app.saveError + '). صدّر نسخة احتياطية الآن.'));
+  return out;
+}
+
+// ───────────────────────── تحميل الحالة ─────────────────────────
+
+async function loadSaved() {
+  app.persisted = await requestPersistence();
+  app.meta = (await kvGet('meta')) || {};
+  const rec = await kvGet('state');
+  return rec || null;
+}
+
+async function listSnapshots() {
+  const keys = (await kvKeys()).filter((k) => /^(snap|pre)-/.test(String(k))).sort().reverse();
+  const out = [];
+  for (const k of keys) { const r = await kvGet(k); out.push({ key: k, savedAt: r.savedAt, rev: r.rev, state: r.state }); }
+  return out;
+}
+
+async function freshStart(ownerName) {
+  const b = Books.create();
+  b.s.settings.ownerName = ownerName || b.s.settings.ownerName;
+  app.books = b;
+  app.rev = 0;
+  await persist();
+  runAudit();
+}
+
+async function adoptState(state, rev) {
+  app.books = new Books(state);
+  app.rev = rev || 0;
+  await persist();
+  runAudit();
+}
+
+
+
+Object.defineProperties(__m, { "newState": { get: () => newState, enumerable: true }, "app": { get: () => app, enumerable: true }, "ui": { get: () => ui, enumerable: true }, "S": { get: () => S, enumerable: true }, "today": { get: () => today, enumerable: true }, "periods": { get: () => periods, enumerable: true }, "periodOf": { get: () => periodOf, enumerable: true }, "inPeriod": { get: () => inPeriod, enumerable: true }, "defaultFund": { get: () => defaultFund, enumerable: true }, "persist": { get: () => persist, enumerable: true }, "saveMeta": { get: () => saveMeta, enumerable: true }, "runAudit": { get: () => runAudit, enumerable: true }, "setState": { get: () => setState, enumerable: true }, "act": { get: () => act, enumerable: true }, "toast": { get: () => toast, enumerable: true }, "sheet": { get: () => sheet, enumerable: true }, "closeAllSheets": { get: () => closeAllSheets, enumerable: true }, "confirmBox": { get: () => confirmBox, enumerable: true }, "route": { get: () => route, enumerable: true }, "go": { get: () => go, enumerable: true }, "replace": { get: () => replace, enumerable: true }, "back": { get: () => back, enumerable: true }, "initHistory": { get: () => initHistory, enumerable: true }, "tab": { get: () => tab, enumerable: true }, "render": { get: () => render, enumerable: true }, "loadSaved": { get: () => loadSaved, enumerable: true }, "listSnapshots": { get: () => listSnapshots, enumerable: true }, "freshStart": { get: () => freshStart, enumerable: true }, "adoptState": { get: () => adoptState, enumerable: true } });
 };
 __defs["app/forms.js"] = function(__m){
 // HM — مكوّنات النماذج: حقول، منتقيات (عميل/صنف)، ونموذج عام مبني على وصف الحقول.
@@ -3355,7 +3435,7 @@ const { openForm, field, moneyInput, selectEl, fundOptions, pickParty, pickProdu
 const { openDocForm, DOC_FORMS, editInitial } = __req("app/docforms.js");
 const { buildPdf } = __req("app/pdf.js");
 const { offerFile, guard } = __req("app/share.js");
-const { productView } = __req("js/core/reports.js");
+const { productView, yearStart } = __req("js/core/reports.js");
 const { HMError } = __req("js/core/util.js");
 
 const partyName = (id) => (id && S().parties[id] ? S().parties[id].name : '');
@@ -3799,6 +3879,7 @@ function docView({ id }) {
   const editable = d.status === 'active' && (CFG[d.kind] || (DOC_FORMS[d.kind] && !DOC_FORMS[d.kind].noEdit && d.kind !== 'repair_deposit'));
   const kids = (d.children || []).map((c) => S().docs[c]).filter(Boolean);
   const actions = [];
+  const locked = d.date < yearStart(S());
   if (d.status === 'active') {
     if (d.kind === 'sale' || d.kind === 'purchase') actions.push(h('button.btn.ghost', { onclick: guard(() => invoicePdf(d)) }, icon('share', 18), 'PDF'));
     if (d.kind === 'receipt' || d.kind === 'disbursement') actions.push(h('button.btn.ghost', { onclick: guard(() => voucherPdf(d)) }, icon('share', 18), 'PDF'));
@@ -3807,8 +3888,8 @@ function docView({ id }) {
       actions.push(h('button.btn.gold', { onclick: () => openDocForm(d.kind === 'sale' ? 'receipt' : 'disbursement', { initial: { partyId: d.partyId, amount: d.credit - d.settled, invoiceId: d.id }, extra: { invoiceId: d.id } }) }, d.kind === 'sale' ? 'تحصيل' : 'دفع'));
     }
     if (d.kind === 'asset_buy' && !d.soldBy) actions.push(h('button.btn.ghost', { onclick: () => openDocForm('asset_sell', { extra: { assetId: d.id } }) }, 'بيع / استبعاد'));
-    if (editable) actions.push(h('button.btn.ghost', { onclick: () => (CFG[d.kind] ? go('invoiceForm', { kind: d.kind, editId: d.id }) : openDocForm(d.kind, { initial: editInitial(d), editId: d.id })) }, icon('edit', 18), 'تعديل'));
-    if (d.kind !== 'fund_merge') actions.push(h('button.btn.danger', { onclick: () => voidForm(d) }, icon('trash', 18), 'إلغاء'));
+    if (editable && !locked) actions.push(h('button.btn.ghost', { onclick: () => (CFG[d.kind] ? go('invoiceForm', { kind: d.kind, editId: d.id }) : openDocForm(d.kind, { initial: editInitial(d), editId: d.id })) }, icon('edit', 18), 'تعديل'));
+    if (d.kind !== 'fund_merge' && !locked) actions.push(h('button.btn.danger', { onclick: () => voidForm(d) }, icon('trash', 18), 'إلغاء'));
   }
   const body = d.kind === 'sale' ? saleBody(d) : d.kind === 'purchase' ? purchaseBody(d) : otherBody(d);
   return h('div',
@@ -3819,6 +3900,7 @@ function docView({ id }) {
       d.status === 'void' ? h('div.warnbox', 'ملغاة' + (d.voidReason ? ' — ' + d.voidReason : '') + (d.replacedBy ? ' (استُبدلت بنسخة معدّلة)' : '')) : null,
       d.replacedBy ? h('div.row', h('span.mut', 'النسخة الحالية'), docBtn(d.replacedBy)) : null,
       d.replaces ? h('div.row', h('span.mut', 'تعدّل عن'), docBtn(d.replaces)) : null),
+    locked ? h('p.hint', 'من سنة مقفلة: للعرض فقط' + (d.kind === 'sale' || d.kind === 'purchase' ? '، ويمكن تسجيل مرتجع عليها بتاريخ اليوم.' : '.')) : null,
     h('div.actions', ...actions),
     ...body,
     kids.length ? h('div.card', h('h3', 'عمليات مرتبطة'), ...kids.map((k) => docRow(k))) : null,
@@ -4043,9 +4125,10 @@ function periodRange(preset, custom) {
   switch (preset) {
     case 'today': return { from: t, to: t, label: 'اليوم ' + t };
     case 'week': return { from: addDays(t, -6), to: t, label: 'آخر 7 أيام' };
-    case 'month': { const r = monthRange(monthOf(t)); return { ...r, label: 'شهر ' + monthOf(t) }; }
+    case 'month': { const r = R.openMonth(S(), monthOf(t)); return { ...r, label: r.from.endsWith('-01') ? 'شهر ' + monthOf(t) : 'منذ بداية السنة ' + r.from }; }
     case 'lastmonth': { const m = monthOf(addDays(monthRange(monthOf(t)).from, -1)); return { ...monthRange(m), label: 'شهر ' + m }; }
-    case 'year': return { from: t.slice(0, 4) + '-01-01', to: t.slice(0, 4) + '-12-31', label: 'سنة ' + t.slice(0, 4) };
+    case 'year': { const st = R.yearStart(S()); return st ? { from: st, to: t, label: 'السنة الحالية من ' + st } : { from: t.slice(0, 4) + '-01-01', to: t.slice(0, 4) + '-12-31', label: 'سنة ' + t.slice(0, 4) }; }
+    case 'lastyear': { const y = S().fiscalYears.slice(-1)[0]; const to = addDays(y.start, -1); return { from: y.from, to, label: `السنة المقفلة حتى ${to}` }; }
     case 'custom': return { from: custom.from || undefined, to: custom.to || undefined, label: `من ${custom.from || '…'} إلى ${custom.to || '…'}` };
     default: return { from: undefined, to: undefined, label: 'كل الفترات' };
   }
@@ -4054,6 +4137,14 @@ function periodRange(preset, custom) {
 const M = 'money';
 const two = (label, amount, extra = {}) => ({ label, amount, ...extra });
 const kvCols = [{ label: 'البند', key: 'label', w: 4 }, { label: 'المبلغ', key: 'amount', w: 2, type: M }];
+
+/** بعد إقفال سنة: حقوق الملكية تبدأ من رصيد أول السنة، ثم تغيّرات السنة الحالية فقط. */
+function equityRows(s, b, to) {
+  const st = R.yearStart(s);
+  if (!st || (to || today()) < st) return [two('رأس المال', b.capital), two('المسحوبات الشخصية', -b.drawings), two('الأرباح المتراكمة', b.retainedProfit)];
+  const o = R.balanceSheet(s, { asOf: addDays(st, -1) });
+  return [two('رأس المال أول السنة', o.equity), two('إضافات رأس المال هذه السنة', b.capital - o.capital), two('المسحوبات الشخصية هذه السنة', o.drawings - b.drawings), two('ربح السنة الحالية', b.retainedProfit - o.retainedProfit)];
+}
 
 function buildReport(id, range) {
   const s = S();
@@ -4104,7 +4195,7 @@ function buildReport(id, range) {
       const b = R.balanceSheet(s, { asOf: to });
       const rows = [two('الأصول', null, { _bold: true }), ...b.assets.map((a) => two(a.name, a.amount)), two('إجمالي الأصول', b.totalAssets, { _bold: true }),
         two('الخصوم', null, { _bold: true }), ...b.liabilities.map((a) => two(a.name, a.amount)), two('إجمالي الخصوم', b.totalLiabilities, { _bold: true }),
-        two('حقوق الملكية', null, { _bold: true }), two('رأس المال', b.capital), two('المسحوبات الشخصية', -b.drawings), two('الأرباح المتراكمة', b.retainedProfit), two('إجمالي حقوق الملكية', b.equity, { _bold: true })];
+        two('حقوق الملكية', null, { _bold: true }), ...equityRows(s, b, to), two('إجمالي حقوق الملكية', b.equity, { _bold: true })];
       return { title: 'المركز المالي ورأس المال', subtitle: 'حتى ' + (to || today()), columns: kvCols, rows, summary: [['الأصول = الخصوم + الملكية', b.balanced ? 1 : 0, 'int']] };
     }
     case 'inventory': {
@@ -4156,12 +4247,13 @@ function reportsListView() {
 route('reports', { title: () => 'التقارير', view: reportsListView });
 
 function reportView({ id }) {
-  const preset = ui.period || 'month';
+  const closed = !!R.yearStart(S());
+  const preset = ui.period === 'lastyear' && !closed ? 'month' : ui.period || 'month';
   const custom = ui.custom || (ui.custom = { from: '', to: '' });
   const range = periodRange(preset, custom);
   let spec;
   try { spec = buildReport(id, range); } catch (e) { return h('div.card.err', e.message); }
-  const presets = [['today', 'اليوم'], ['week', '7 أيام'], ['month', 'الشهر'], ['lastmonth', 'الماضي'], ['year', 'السنة'], ['all', 'الكل'], ['custom', 'مخصص']];
+  const presets = [['today', 'اليوم'], ['week', '7 أيام'], ['month', 'الشهر'], ['lastmonth', 'الماضي'], ['year', 'السنة'], ...(closed ? [['lastyear', 'السنة المقفلة']] : []), ['all', 'الكل'], ['custom', 'مخصص']];
   return h('div',
     h('div.chips', presets.map(([k, l]) => h('button.chip', { class: preset === k ? 'on' : '', onclick: () => { ui.period = k; render(); } }, l))),
     preset === 'custom' ? h('div.row-gap', h('input.inp', { type: 'date', value: custom.from, onchange: (e) => { custom.from = e.target.value; render(); } }), h('input.inp', { type: 'date', value: custom.to, onchange: (e) => { custom.to = e.target.value; render(); } })) : null,
@@ -4351,13 +4443,13 @@ Object.defineProperties(__m, { "loadLock": { get: () => loadLock, enumerable: tr
 };
 __defs["app/scr_more.js"] = function(__m){
 // HM — تبويب المزيد: المصروفات، الموظفون، سجل العمليات، الإعداد الأولي، النسخ الاحتياطي، الإعدادات.
-const { h, icon, money, fm, KIND_LABEL } = __req("app/dom.js");
+const { h, icon, money, fm, KIND_LABEL, uid } = __req("app/dom.js");
 const { route, go, replace, app, S, ui, render, act, toast, today, sheet, confirmBox, defaultFund, runAudit, persist, saveMeta, adoptState, listSnapshots, freshStart } = __req("app/app.js");
 const { openForm, field, selectEl, plainMoney, fundOptions } = __req("app/forms.js");
 const { openDocForm } = __req("app/docforms.js");
 const { docRow, docsSorted, acctName } = __req("app/scr_docs.js");
 const R = __req("js/core/reports.js");
-const { monthOf, monthRange } = __req("js/core/util.js");
+const { monthOf, monthRange, addDays } = __req("js/core/util.js");
 const { audit } = __req("js/core/audit.js");
 const { verifyBackup } = __req("js/core/backup.js");
 const { kvSet, kvGet, kvDel, kvKeys } = __req("app/db.js");
@@ -4391,6 +4483,7 @@ function moreView() {
       tile('chart', 'التقارير', 'أرباح، مبيعات، ديون', () => go('reports')),
       tile('list', 'سجل العمليات', 'كل ما سُجّل', () => go('log')),
       tile('cloud', 'النسخ والتصدير', 'احتياطي، استعادة، Excel', () => go('backup')),
+      tile('lock', 'إقفال السنة', 'بدء سنة جديدة', () => go('year')),
       tile('gear', 'الإعدادات والأمان', 'قفل، صندوق افتراضي، فحص', () => go('settings')),
       tile('wallet', 'الإعداد الأولي', 'أرصدة افتتاحية', () => go('setup'))));
 }
@@ -4462,12 +4555,55 @@ route('employee', { title: (p) => (S().employees[p.id] ? S().employees[p.id].nam
 
 function capitalView() {
   const bs = R.balanceSheet(S(), {});
+  const st = R.yearStart(S());
+  const o = st ? R.balanceSheet(S(), { asOf: addDays(st, -1) }) : { capital: 0, drawings: 0, retainedProfit: 0, equity: 0 };
   return h('div',
-    h('div.card.gold', h('div.row', h('span.mut', 'رأس المال المُدخَل'), money(bs.capital, { plain: true })), h('div.row', h('span.mut', 'مسحوبات المالك'), money(bs.drawings, { plain: true })),
-      h('div.row', h('span.mut', 'الأرباح المتراكمة'), money(bs.retainedProfit)), h('div.row.total', h('span', 'حقوق الملكية'), money(bs.equity, { plain: true }))),
+    h('div.card.gold', st ? h('div.row', h('span.mut', 'رأس المال أول السنة'), money(o.equity, { plain: true })) : null, h('div.row', h('span.mut', st ? 'إضافات هذه السنة' : 'رأس المال المُدخَل'), money(bs.capital - o.capital, { plain: true })), h('div.row', h('span.mut', 'مسحوبات المالك'), money(bs.drawings - o.drawings, { plain: true })),
+      h('div.row', h('span.mut', st ? 'ربح السنة الحالية' : 'الأرباح المتراكمة'), money(bs.retainedProfit - o.retainedProfit)), h('div.row.total', h('span', 'حقوق الملكية'), money(bs.equity, { plain: true }))),
     h('div.actions', h('button.btn.gold', { onclick: () => openDocForm('owner_in') }, 'إيداع من المالك'), h('button.btn.ghost', { onclick: () => openDocForm('owner_out') }, 'سحب شخصي')),
     h('div.list', ...docsSorted((d) => d.kind === 'owner_in' || d.kind === 'owner_out').map(docRow)));
 }
+// ───────────────────────── إقفال السنة ─────────────────────────
+
+const iso = (d) => `\u2066${d}\u2069`; // يمنع انقلاب التاريخ وسط النص العربي
+
+function yearView() {
+  const s = S();
+  const cur = R.yearStart(s);
+  const m = (a) => money(a, { plain: true });
+  const r = (l, v) => h('div.row', h('span.mut', l), h('b', v));
+  const first = Object.values(s.docs).map((d) => d.date).sort()[0];
+  const start = ui.yearStart && ui.yearStart <= today() ? ui.yearStart : today();
+  const can = Object.values(s.docs).some((d) => d.date < start && d.date >= cur);
+  const y = can ? R.yearSummary(s, cur || first, addDays(start, -1)) : null;
+  const pend = pending().count;
+  const close = async () => {
+    const yes = await confirmBox(`ستُقفل كل العمليات قبل ${start}، ويصبح المخزون والصناديق والديون أرصدة أول المدة. لا يُحذف شيء، ويمكنك فتح السنة لاحقاً من هذه الشاشة.`, { ok: 'أقفل وابدأ سنة جديدة' });
+    if (!yes) return;
+    await kvSet('pre-' + stamp(), { rev: app.rev, savedAt: new Date().toISOString(), state: app.books.s });
+    act((b) => b.closeYear({ start }, uid()), { success: 'أُقفلت السنة وبدأت سنة جديدة' });
+  };
+  const reopen = async () => {
+    if (await confirmBox('ستعود عمليات السنة المقفلة قابلة للتعديل، وترجع الأرقام كما كانت قبل الإقفال.', { danger: true, ok: 'افتح السنة' })) act((b) => b.reopenYear(uid()), { success: 'فُتحت السنة' });
+  };
+  return h('div',
+    cur ? h('div.okbox', `السنة الحالية بدأت ${cur}`) : null,
+    h('div.card.gold', h('h3', 'إقفال وبدء سنة جديدة'),
+      field('أول يوم في السنة الجديدة', h('input.inp', { type: 'date', value: start, max: today(), onchange: (e) => { ui.yearStart = e.target.value; render(); } })),
+      y ? h('div',
+        h('p.hint', `السنة التي ستُقفل: ${iso(cur || first)} إلى ${iso(addDays(start, -1))}`),
+        r('صافي المبيعات', m(y.sales)), r('إيراد الصيانة', m(y.repairs)), r('صافي الربح', money(y.netProfit)), r('المسحوبات الشخصية', m(y.drawings)),
+        h('h3', { style: { marginTop: '14px' } }, 'أرصدة أول المدة'),
+        r('المخزون', h('span', m(y.stockValue), ` (${y.stockQty} قطعة)`)), r('الصناديق', m(y.funds)), r('المدينون', m(y.owedToMe)), r('الدائنون', m(y.owedByMe)), r('رأس المال (حقوق الملكية)', m(y.equity)),
+        pend ? h('div', { style: { marginTop: '12px' } }, h('div.warnbox', movesText(pend) + ' غير محفوظة في نسخة احتياطية. احفظ نسخة أولاً.'), h('button.btn.ghost.block', { onclick: doBackup }, 'حفظ نسخة أولاً')) : null,
+        h('button.btn.primary.block', { style: { marginTop: '12px' }, onclick: close }, 'إقفال السنة'))
+        : h('p.hint', 'لا توجد عمليات قبل هذا اليوم لإقفالها.')),
+    s.fiscalYears.length ? h('div.sec', h('b', 'سنوات مقفلة')) : null,
+    ...s.fiscalYears.map((f) => { const to = addDays(f.start, -1); const q = R.yearSummary(s, f.from, to); return h('div.card', h('h3', `${iso(f.from)} إلى ${iso(to)}`), r('صافي المبيعات', m(q.sales)), r('إيراد الصيانة', m(q.repairs)), r('صافي الربح', money(q.netProfit)), r('حقوق الملكية في نهايتها', m(q.equity))); }).reverse(),
+    s.fiscalYears.length ? h('button.btn.ghost.block', { onclick: reopen }, 'فتح آخر سنة مقفلة') : null);
+}
+route('year', { title: () => 'إقفال السنة', view: yearView });
+
 route('capital', { title: () => 'رأس المال', view: capitalView });
 
 // ───────────────────────── سجل العمليات ─────────────────────────
@@ -4774,7 +4910,7 @@ const { productForm } = __req("app/forms.js");
 const { openDocForm } = __req("app/docforms.js");
 const { docRow, docsSorted } = __req("app/scr_docs.js");
 const { quickSale, quickPurchase } = __req("app/scr_quick.js");
-const { stockSummary, productView } = __req("js/core/reports.js");
+const { stockSummary, productView, yearStart } = __req("js/core/reports.js");
 const { productGroup } = __req("js/core/store.js");
 
 const seg = (items, cur, set) => h('div.seg', items.map(([id, l]) => h('button', { class: cur === id ? 'on' : '', onclick: () => set(id) }, l)));
@@ -4823,9 +4959,11 @@ function openingView() {
   const s = S();
   const sm = stockSummary(s);
   const rows = Object.values(s.products).filter((p) => sm[p.id].opening).sort((a, b) => sm[b.id].openingValue - sm[a.id].openingValue);
-  const docs = docsSorted((d) => d.kind === 'open_stock');
+  const start = yearStart(s);
+  const docs = docsSorted((d) => d.kind === 'open_stock' && d.date >= start);
   return h('div',
     h('div.kpis', h('div.kpi', h('div.k', 'قيمة أول المدة'), h('div.v', money(rows.reduce((a, p) => a + sm[p.id].openingValue, 0), { plain: true }))), h('div.kpi', h('div.k', 'عدد القطع'), h('div.v.num', String(rows.reduce((a, p) => a + sm[p.id].opening, 0))))),
+    start ? h('p.hint', `جرد نهاية السنة السابقة، وهو رصيد بداية السنة الحالية ${start}.`) : null,
     h('div.list', ...(rows.length ? rows.map((p) => h('button.item', { onclick: () => go('product', { id: p.id }) },
       h('div.item-main', h('b', p.name), h('small', 'الآن: ' + p.qty)),
       h('div.item-side', h('b.num.qty', String(sm[p.id].opening)), h('small', money(sm[p.id].openingValue, { plain: true }))))) : [h('div.empty', 'لم يُسجَّل مخزون أول المدة')])),
@@ -4884,13 +5022,12 @@ Object.defineProperties(__m, { "groupStock": { get: () => groupStock, enumerable
 __defs["app/scr_repairs.js"] = function(__m){
 // HM — قسم الصيانة: الأعمال (السعر، مع قطعة أو بدون) ومخزون قطع الصيانة.
 const { h, icon, money } = __req("app/dom.js");
-const { route, go, app, S, today, ui, render, defaultFund } = __req("app/app.js");
+const { route, go, app, S, today, ui, render, defaultFund, periods, periodOf, inPeriod } = __req("app/app.js");
 const { openForm, softMoney, softInt } = __req("app/forms.js");
 const { docsSorted } = __req("app/scr_docs.js");
 const { groupStock } = __req("app/scr_inventory.js");
 const { repairReport, productView } = __req("js/core/reports.js");
 const { productGroup } = __req("js/core/store.js");
-const { monthOf, monthRange } = __req("js/core/util.js");
 
 const isPart = (p) => productGroup(p) === 'part';
 
@@ -4923,15 +5060,15 @@ function quickRepairForm() {
 
 function jobsView() {
   const f = ui.repFilter;
-  const r = f === 'today' ? { from: today(), to: today() } : f === 'month' ? monthRange(monthOf(today())) : {};
+  const r = periodOf(f);
   const m = repairReport(S(), r);
-  const docs = docsSorted((d) => d.kind === 'repair_delivery' && (!r.from || (d.date >= r.from && d.date <= r.to)));
+  const docs = docsSorted((d) => d.kind === 'repair_delivery' && inPeriod(d, r));
   const row = (d) => h('button.item' + (d.status === 'void' ? '.void' : ''), { onclick: () => go('doc', { id: d.id }) },
     h('div.item-main', h('b', (S().repairs[d.repairId] || {}).fault || 'صيانة'), h('small', `${d.date} • ${d.parts.length ? d.parts.map((p) => `${p.name} × ${p.qty}`).join('، ') : 'بدون قطعة'}`)),
     h('div.item-side', money(d.fee, { plain: true }), d.status === 'void' ? h('span.badge.bad', 'ملغاة') : d.partsCost ? h('small', 'ربح ', money(d.profit, { plain: true })) : null));
   const kpi = (k, v) => h('div.kpi', h('div.k', k), h('div.v', v));
   return h('div',
-    h('div.chips', [['today', 'اليوم'], ['month', 'هذا الشهر'], ['all', 'الكل']].map(([id, l]) => h('button.chip', { class: f === id ? 'on' : '', onclick: () => { ui.repFilter = id; render(); } }, l))),
+    h('div.chips', periods().map(([id, l]) => h('button.chip', { class: f === id ? 'on' : '', onclick: () => { ui.repFilter = id; render(); } }, l))),
     h('div.kpis', { style: { marginTop: '6px' } }, kpi('إيراد الصيانة', money(m.fee, { plain: true })), kpi('عدد الأعمال', h('span.num', String(m.rows.length))),
       kpi('تكلفة القطع', money(m.partsCost, { plain: true })), kpi('ربح الصيانة', money(m.profit))),
     h('div.list', ...(docs.length ? docs.slice(0, 300).map(row) : [h('div.empty', 'لا توجد أعمال صيانة')])),
@@ -4950,7 +5087,7 @@ __defs["app/scr_home.js"] = function(__m){
 // HM — الشاشة الرئيسية: مؤشرات اليوم والشهر، الأرصدة، رسوم بيانية، واختصارات.
 const { h, icon, money } = __req("app/dom.js");
 const { route, go, app, S, today, ui, tab } = __req("app/app.js");
-const { dashboard, stockSummary, salesSummary, purchasesReport } = __req("js/core/reports.js");
+const { dashboard, stockSummary, salesSummary, purchasesReport, openMonth } = __req("js/core/reports.js");
 const { productGroup } = __req("js/core/store.js");
 const { monthOf, monthRange } = __req("js/core/util.js");
 const { barChart } = __req("app/charts.js");
@@ -4988,6 +5125,9 @@ function homeView() {
   const pend = pending().count;
   if (pend) out.push(h('button.backup-bar', { onclick: doBackup }, icon('cloud', 22), h('div', h('b', 'إنهاء التسجيل وحفظ نسخة'), h('small', movesText(pend) + ' بعد آخر نسخة محفوظة'))));
 
+  const mr = openMonth(s, monthOf(t));
+  const fresh = mr.from > monthRange(monthOf(t)).from; // السنة الجديدة بدأت هذا الشهر
+  const per = fresh ? 'السنة' : 'الشهر';
   const sm = stockSummary(s);
   const opening = Object.values(sm).reduce((a, x) => a + x.openingValue, 0);
   const devices = Object.values(s.products).filter((p) => p.active && productGroup(p) === 'device').reduce((a, p) => a + p.qty, 0);
@@ -4995,8 +5135,8 @@ function homeView() {
   const m = (a) => money(a, { plain: true });
   out.push(h('div.sec', h('b', 'القوائم')));
   out.push(h('div.menu.three',
-    tile('sales', 'المبيعات', m(salesSummary(s, monthRange(monthOf(t))).net), () => tab('sales')),
-    tile('cart', 'المشتريات', m(purchasesReport(s, monthRange(monthOf(t))).net), () => tab('purchases')),
+    tile('sales', 'المبيعات', m(salesSummary(s, mr).net), () => tab('sales')),
+    tile('cart', 'المشتريات', m(purchasesReport(s, mr).net), () => tab('purchases')),
     tile('box', 'المخزون الحالي', m(d.inventoryValue), () => { ui.invSeg = 'now'; tab('inventory'); }),
     tile('list', 'أول المدة', m(opening), () => go('opening')),
     tile('phone', 'الأجهزة', devices + ' جهاز', () => go('devices')),
@@ -5004,15 +5144,15 @@ function homeView() {
     tile('users', 'المدينون', m(d.owedToMe), () => go('debtors')),
     tile('people', 'الدائنون', m(d.owedByMe), () => go('creditors')),
     tile('desk', 'الأصول الثابتة', m(s.accounts['1500'].bal), () => go('assets'))));
-  out.push(h('p.hint', 'المبيعات والمشتريات والصيانة: هذا الشهر. الباقي: الرصيد الآن.'));
+  out.push(h('p.hint', 'المبيعات والمشتريات والصيانة: ' + (fresh ? 'منذ بداية السنة ' + mr.from : 'هذا الشهر') + '. الباقي: الرصيد الآن.'));
 
   out.push(h('div.sec', h('b', 'ملخص')));
   out.push(h('div.kpis',
     h('div.kpi.hero', h('div.k', 'حقوق الملكية (رأس المال + الأرباح − المسحوبات)'), h('div.v', money(d.equity, { plain: true }))),
     kpi('مبيعات اليوم مع الصيانة', money(d.salesToday, { plain: true })),
     kpi('صافي ربح اليوم', money(d.netProfitToday), { cls: d.netProfitToday < 0 ? 'neg' : 'pos' }),
-    kpi('مصروفات الشهر', money(d.expensesMonth, { plain: true })),
-    kpi('صافي ربح الشهر', money(d.netProfitMonth), { cls: d.netProfitMonth < 0 ? 'neg' : 'pos' })));
+    kpi('مصروفات ' + per, money(d.expensesMonth, { plain: true })),
+    kpi('صافي ربح ' + per, money(d.netProfitMonth), { cls: d.netProfitMonth < 0 ? 'neg' : 'pos' })));
 
   out.push(h('div.sec', h('b', 'الصناديق والمحافظ'), h('button.btn.sm.ghost', { onclick: () => go('funds') }, 'الكل')));
   out.push(h('div.list', ...d.funds.map((f) => h('button.item', { onclick: () => go('fund', { id: f.id }) },
@@ -5037,15 +5177,12 @@ Object.defineProperties(__m, {  });
 __defs["app/scr_sales.js"] = function(__m){
 // HM — قائمة المبيعات (الفواتير والمرتجعات) وقائمة المشتريات.
 const { h, icon, money } = __req("app/dom.js");
-const { route, go, S, today, ui, render } = __req("app/app.js");
+const { route, go, S, ui, render, periods, periodOf, inPeriod } = __req("app/app.js");
 const { docStatus, docAmount, docsSorted, partyName } = __req("app/scr_docs.js");
 const { quickSale, quickPurchase, salesReturn } = __req("app/scr_quick.js");
 const { salesSummary, purchasesReport } = __req("js/core/reports.js");
-const { monthOf, monthRange } = __req("js/core/util.js");
 
 const chips = (items, cur, set) => h('div.chips', items.map(([id, l]) => h('button.chip', { class: cur === id ? 'on' : '', onclick: () => set(id) }, l)));
-const PERIODS = [['today', 'اليوم'], ['month', 'هذا الشهر'], ['all', 'الكل'], ['debt', 'دين لم يُسدَّد']];
-const rangeOf = (f) => (f === 'today' ? { from: today(), to: today() } : f === 'month' ? monthRange(monthOf(today())) : {});
 const kpi = (k, v, cls) => h('div.kpi', h('div.k', k), h('div.v', { class: cls || '' }, v));
 
 function tradeView(sale) {
@@ -5053,10 +5190,10 @@ function tradeView(sale) {
   const fk = sale ? 'salesFilter' : 'purFilter';
   const qk = sale ? 'q' : 'purQ';
   const f = ui[fk];
-  const r = rangeOf(f);
+  const r = periodOf(f);
   const box = h('div.list');
   const left = (d) => (d.status === 'active' && d.kind === kind ? d.credit - d.settled : 0);
-  const base = docsSorted((d) => (d.kind === kind || d.kind === 'return_' + kind) && (!r.from || (d.date >= r.from && d.date <= r.to)) && (f !== 'debt' || left(d) > 0));
+  const base = docsSorted((d) => (d.kind === kind || d.kind === 'return_' + kind) && inPeriod(d, r) && (f !== 'debt' || left(d) > 0));
   const linesOf = (d) => (d.lines || S().docs[d.invoiceId || d.purchaseId].lines).map((l) => l.name).join(' ');
   // السطر يعرض الأصناف نفسها، ورقم الفاتورة تحتها
   const row = (d) => {
@@ -5082,7 +5219,7 @@ function tradeView(sale) {
       sale ? h('button.btn.primary', { onclick: () => quickSale() }, icon('plus', 18), 'بيع سريع') : h('button.btn.primary', { onclick: () => quickPurchase() }, icon('plus', 18), 'شراء سريع'),
       sale ? h('button.btn.ghost', { onclick: salesReturn }, icon('undo', 18), 'مرتجع مبيعات') : null,
       h('button.btn.ghost', { onclick: () => go('invoiceForm', { kind }) }, 'فاتورة بعدة أصناف')),
-    chips(PERIODS, f, (v) => { ui[fk] = v; render(); }),
+    chips([...periods(), ['debt', 'دين لم يُسدَّد']], f, (v) => { ui[fk] = v; render(); }),
     h('div.kpis', { style: { marginTop: '6px' } }, ks),
     h('input.inp', { type: 'search', placeholder: 'ابحث بالصنف أو الاسم أو رقم الفاتورة…', value: ui[qk] || '', oninput: (e) => { ui[qk] = e.target.value; draw(); } }),
     h('div', { style: { height: '10px' } }), box);
