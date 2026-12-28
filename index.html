@@ -592,6 +592,7 @@ const debounce = (fn, ms = 150) => { let t; return (...a) => { clearTimeout(t); 
 Object.defineProperties(__m, { "h": { get: () => h, enumerable: true }, "svg": { get: () => svg, enumerable: true }, "clear": { get: () => clear, enumerable: true }, "fm": { get: () => fm, enumerable: true }, "money": { get: () => money, enumerable: true }, "KIND_LABEL": { get: () => KIND_LABEL, enumerable: true }, "STATUS_LABEL": { get: () => STATUS_LABEL, enumerable: true }, "icon": { get: () => icon, enumerable: true }, "uid": { get: () => uid, enumerable: true }, "debounce": { get: () => debounce, enumerable: true } });
 };
 __defs["js/core/store.js"] = function(__m){
+const { addDays } = __req("js/core/util.js");
 // HM — حالة التطبيق + آلية التراجع الذري (Tx) + دليل الحسابات الافتراضي.
 
 /** كل تعديل على الحالة يمر عبر Tx ليمكن التراجع عنه كاملاً إذا فشلت العملية في منتصفها. */
@@ -674,6 +675,15 @@ function upgradeState(s) {
   return s;
 }
 
+/**
+ * التاريخ المحاسبي لمستند: إن أُقفلت السنة وسط يوم، فما سُجّل قبل لحظة الإقفال في ذلك اليوم
+ * يتبع السنة المقفلة (يُعامل كآخر يوم فيها)، وما بعدها يتبع السنة الجديدة. التاريخ المعروض لا يتغير.
+ */
+function bookDate(s, d) {
+  for (const y of s.fiscalYears || []) if (y.cut && d.date === y.start && d.ts <= y.cut) return addDays(y.start, -1);
+  return d.date;
+}
+
 /** قسم الصنف: أجهزة (هواتف جديدة/مستعملة)، قطع صيانة، أو بضاعة عامة. */
 function productGroup(p) {
   if (p.categoryId === 'C-newphones' || p.categoryId === 'C-usedphones') return 'device';
@@ -708,7 +718,7 @@ function newState() {
   };
 }
 
-Object.defineProperties(__m, { "Tx": { get: () => Tx, enumerable: true }, "DEFAULT_ACCOUNTS": { get: () => DEFAULT_ACCOUNTS, enumerable: true }, "DEFAULT_CATEGORIES": { get: () => DEFAULT_CATEGORIES, enumerable: true }, "KIND_PREFIX": { get: () => KIND_PREFIX, enumerable: true }, "upgradeState": { get: () => upgradeState, enumerable: true }, "productGroup": { get: () => productGroup, enumerable: true }, "newState": { get: () => newState, enumerable: true } });
+Object.defineProperties(__m, { "Tx": { get: () => Tx, enumerable: true }, "DEFAULT_ACCOUNTS": { get: () => DEFAULT_ACCOUNTS, enumerable: true }, "DEFAULT_CATEGORIES": { get: () => DEFAULT_CATEGORIES, enumerable: true }, "KIND_PREFIX": { get: () => KIND_PREFIX, enumerable: true }, "upgradeState": { get: () => upgradeState, enumerable: true }, "bookDate": { get: () => bookDate, enumerable: true }, "productGroup": { get: () => productGroup, enumerable: true }, "newState": { get: () => newState, enumerable: true } });
 };
 __defs["js/core/engine.js"] = function(__m){
 // HM — المحرك المحاسبي: قيد مزدوج، دفتر أستاذ لا يُحذف منه شيء، مخزون بالمتوسط المرجح.
@@ -720,7 +730,7 @@ __defs["js/core/engine.js"] = function(__m){
 //  4) تكلفة البضاعة المباعة تُسجَّل مع كل بيع (متوسط مرجح)، والبيع بالدين ذمم مدينة وليس نقداً.
 
 const { fail, posInt, nonNegInt, mulDiv, allocate, isDate, localDate } = __req("js/core/util.js");
-const { Tx, newState, upgradeState, KIND_PREFIX } = __req("js/core/store.js");
+const { Tx, newState, upgradeState, bookDate, KIND_PREFIX } = __req("js/core/store.js");
 
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const sum = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
@@ -1373,7 +1383,7 @@ class Books {
     if (st && date < st) fail('PERIOD_CLOSED', `هذه العملية من سنة مقفلة (قبل ${st}) ولا يمكن تعديلها أو إلغاؤها`);
   }
 
-  /** start = أول يوم في السنة الجديدة (اليوم أو قبله). */
+  /** start = أول يوم في السنة الجديدة. إن كان اليوم: يشمل الإقفال كل ما سُجّل حتى هذه اللحظة، فيصبح الجرد الحالي أول المدة. */
   closeYear({ start } = {}, opKey) {
     return this._atomic(() => {
       const dup = this._seen(opKey);
@@ -1381,9 +1391,11 @@ class Books {
       if (!isDate(start)) fail('BAD_DATE', 'تاريخ غير صالح');
       if (start > this._today()) fail('BAD_DATE', 'لا يمكن أن تبدأ السنة الجديدة في يوم لم يأتِ بعد');
       const prev = this._yearStart();
-      const dates = Object.values(this.s.docs).map((d) => d.date).filter((d) => d < start && (!prev || d >= prev)).sort();
+      if (prev && start <= prev) fail('BAD_DATE', 'هذا اليوم ضمن سنة مقفلة أو بداية السنة الحالية');
+      const now = start === this._today();
+      const dates = Object.values(this.s.docs).map((d) => bookDate(this.s, d)).filter((d) => (now ? d <= start : d < start) && (!prev || d >= prev)).sort();
       if (!dates.length) fail('NOTHING_TO_CLOSE', 'لا توجد عمليات قبل هذا اليوم لإقفالها');
-      this._set(this.s, 'fiscalYears', [...this.s.fiscalYears, { from: prev || dates[0], start, closedAt: this.now().toISOString() }]);
+      this._set(this.s, 'fiscalYears', [...this.s.fiscalYears, { from: prev || dates[0], start, cut: now ? this.now().toISOString() : '', closedAt: this.now().toISOString() }]);
       this._set(this.s.ops, opKey, { coll: 'accounts', id: '3000' });
       return { item: this.s.settings, duplicate: false };
     });
@@ -1702,7 +1714,7 @@ class Books {
 
   _void(doc, reason) {
     if (doc.status !== 'active') fail('NOT_ACTIVE', 'العملية ملغاة مسبقاً');
-    this._needOpen(doc.date);
+    this._needOpen(bookDate(this.s, doc));
     const live = doc.children.map((id) => this.s.docs[id]).filter((c) => c && c.status === 'active');
     if (live.length) {
       const nums = [...new Set(live.map((c) => c.number))];
@@ -1937,6 +1949,7 @@ __defs["js/core/reports.js"] = function(__m){
 // البيع بالدين يدخل المبيعات والربح لكنه لا يدخل الصندوق قبل التحصيل (انظر cashFlow).
 
 const { monthOf, monthRange, addDays } = __req("js/core/util.js");
+const { bookDate } = __req("js/core/store.js");
 
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
@@ -1948,7 +1961,7 @@ function inRange(date, from, to) {
 function accountTotals(s, { from, to } = {}) {
   const t = {};
   for (const e of Object.values(s.entries)) {
-    if (!inRange(e.date, from, to)) continue;
+    if (!inRange(bookDate(s, s.docs[e.docId]), from, to)) continue;
     for (const l of e.lines) {
       const x = t[l.a] || (t[l.a] = { d: 0, c: 0 });
       x.d += l.d || 0;
@@ -2032,7 +2045,7 @@ function profitSeries(s, keyFn, { from, to } = {}) {
   const out = new Map();
   const row = (k) => out.get(k) || out.set(k, { key: k, netSales: 0, repairRevenue: 0, cogs: 0, expenses: 0, profit: 0 }).get(k);
   for (const e of Object.values(s.entries)) {
-    if (!inRange(e.date, from, to)) continue;
+    if (!inRange(bookDate(s, s.docs[e.docId]), from, to)) continue;
     const r = row(keyFn(e.date));
     for (const l of e.lines) {
       const a = s.accounts[l.a];
@@ -2163,7 +2176,7 @@ function cashFlow(s, { from, to } = {}) {
   let inflow = 0;
   let outflow = 0;
   for (const e of Object.values(s.entries)) {
-    if (!inRange(e.date, from, to)) continue;
+    if (!inRange(bookDate(s, s.docs[e.docId]), from, to)) continue;
     const kind = s.docs[e.docId].kind;
     for (const l of e.lines) {
       if (s.accounts[l.a].group !== 'fund') continue;
@@ -2178,10 +2191,10 @@ function cashFlow(s, { from, to } = {}) {
 
 function purchasesReport(s, { from, to } = {}) {
   const rows = Object.values(s.docs)
-    .filter((d) => d.status === 'active' && d.kind === 'purchase' && inRange(d.date, from, to))
+    .filter((d) => d.status === 'active' && d.kind === 'purchase' && inRange(bookDate(s, d), from, to))
     .map((d) => ({ docId: d.id, number: d.number, date: d.date, partyId: d.partyId, net: d.net, paid: d.paid, credit: d.credit }));
   const returns = sum(
-    Object.values(s.docs).filter((d) => d.status === 'active' && d.kind === 'return_purchase' && inRange(d.date, from, to)).map((d) => d.refund),
+    Object.values(s.docs).filter((d) => d.status === 'active' && d.kind === 'return_purchase' && inRange(bookDate(s, d), from, to)).map((d) => d.refund),
   );
   return { rows, total: sum(rows.map((r) => r.net)), returns, net: sum(rows.map((r) => r.net)) - returns };
 }
@@ -2198,7 +2211,7 @@ function expensesReport(s, ym) {
 
 function repairReport(s, { from, to } = {}) {
   const rows = Object.values(s.docs)
-    .filter((d) => d.status === 'active' && d.kind === 'repair_delivery' && inRange(d.date, from, to))
+    .filter((d) => d.status === 'active' && d.kind === 'repair_delivery' && inRange(bookDate(s, d), from, to))
     .map((d) => ({ docId: d.id, number: d.number, date: d.date, repairId: d.repairId, fee: d.fee, partsCost: d.partsCost, commission: d.commission, profit: d.profit }));
   return {
     rows,
@@ -2220,7 +2233,7 @@ function yearSummary(s, from, to) {
   const is = incomeStatement(s, { from, to });
   const bs = balanceSheet(s, { asOf: to });
   let qty = 0;
-  for (const m of Object.values(s.stockMoves)) if (m.date <= to) qty += m.dQty;
+  for (const m of Object.values(s.stockMoves)) if (bookDate(s, s.docs[m.docId]) <= to) qty += m.dQty;
   const t = accountTotals(s, { to });
   const bal = (id) => balanceOf(s, t, id);
   return { sales: is.netSales, repairs: is.repairRevenue, netProfit: is.netProfit, drawings: is.personalDrawings, equity: bs.equity, stockQty: qty, stockValue: bal('1300'),
@@ -2273,7 +2286,7 @@ function stockSummary(s) {
   for (const id of Object.keys(s.products)) out[id] = blank();
   for (const m of Object.values(s.stockMoves)) {
     const r = out[m.productId];
-    const col = m.date < start ? 'opening' : MOVE_COL[s.docs[m.docId].kind];
+    const col = bookDate(s, s.docs[m.docId]) < start ? 'opening' : MOVE_COL[s.docs[m.docId].kind];
     r[col] += m.dQty;
     if (col === 'opening') r.openingValue += m.dValue;
     r.current += m.dQty;
@@ -2292,7 +2305,7 @@ function fixedAssets(s) {
 function salesSummary(s, { from, to } = {}) {
   let gross = 0; let returns = 0; let profit = 0; let count = 0;
   for (const d of Object.values(s.docs)) {
-    if (d.status !== 'active' || !inRange(d.date, from, to)) continue;
+    if (d.status !== 'active' || !inRange(bookDate(s, d), from, to)) continue;
     if (d.kind === 'sale') { gross += d.net; profit += d.profit; count += 1; }
     else if (d.kind === 'return_sale') { returns += d.refund; profit -= d.refund - d.cost; }
   }
@@ -2352,6 +2365,7 @@ const { Books } = __req("js/core/engine.js");
 const { audit } = __req("js/core/audit.js");
 const { newState } = __req("js/core/store.js");
 const { HMError, addDays, localDate, monthOf } = __req("js/core/util.js");
+const { bookDate } = __req("js/core/store.js");
 const { yearStart, openMonth } = __req("js/core/reports.js");
 const { h, clear, icon } = __req("app/dom.js");
 const { kvGet, kvSet, kvDel, kvKeys, requestPersistence } = __req("app/db.js");
@@ -2381,7 +2395,7 @@ function periodOf(f) {
   if (f === 'debt') return {};
   return st ? { from: st } : {};
 }
-const inPeriod = (d, r) => (!r.from || d.date >= r.from) && (!r.to || d.date <= r.to);
+const inPeriod = (d, r) => (!r.from || bookDate(S(), d) >= r.from) && (!r.to || bookDate(S(), d) <= r.to);
 
 /** الصندوق الافتراضي لكل العمليات: بنك القدس (1020). يعود للنقد (1010) أو لأول صندوق فعّال فقط إن لم يكن متاحاً. */
 const defaultFund = () => {
@@ -3436,6 +3450,7 @@ const { openDocForm, DOC_FORMS, editInitial } = __req("app/docforms.js");
 const { buildPdf } = __req("app/pdf.js");
 const { offerFile, guard } = __req("app/share.js");
 const { productView, yearStart } = __req("js/core/reports.js");
+const { bookDate } = __req("js/core/store.js");
 const { HMError } = __req("js/core/util.js");
 
 const partyName = (id) => (id && S().parties[id] ? S().parties[id].name : '');
@@ -3879,7 +3894,7 @@ function docView({ id }) {
   const editable = d.status === 'active' && (CFG[d.kind] || (DOC_FORMS[d.kind] && !DOC_FORMS[d.kind].noEdit && d.kind !== 'repair_deposit'));
   const kids = (d.children || []).map((c) => S().docs[c]).filter(Boolean);
   const actions = [];
-  const locked = d.date < yearStart(S());
+  const locked = bookDate(S(), d) < yearStart(S());
   if (d.status === 'active') {
     if (d.kind === 'sale' || d.kind === 'purchase') actions.push(h('button.btn.ghost', { onclick: guard(() => invoicePdf(d)) }, icon('share', 18), 'PDF'));
     if (d.kind === 'receipt' || d.kind === 'disbursement') actions.push(h('button.btn.ghost', { onclick: guard(() => voucherPdf(d)) }, icon('share', 18), 'PDF'));
@@ -4128,7 +4143,7 @@ function periodRange(preset, custom) {
     case 'month': { const r = R.openMonth(S(), monthOf(t)); return { ...r, label: r.from.endsWith('-01') ? 'شهر ' + monthOf(t) : 'منذ بداية السنة ' + r.from }; }
     case 'lastmonth': { const m = monthOf(addDays(monthRange(monthOf(t)).from, -1)); return { ...monthRange(m), label: 'شهر ' + m }; }
     case 'year': { const st = R.yearStart(S()); return st ? { from: st, to: t, label: 'السنة الحالية من ' + st } : { from: t.slice(0, 4) + '-01-01', to: t.slice(0, 4) + '-12-31', label: 'سنة ' + t.slice(0, 4) }; }
-    case 'lastyear': { const y = S().fiscalYears.slice(-1)[0]; const to = addDays(y.start, -1); return { from: y.from, to, label: `السنة المقفلة حتى ${to}` }; }
+    case 'lastyear': { const y = S().fiscalYears.slice(-1)[0]; const to = addDays(y.start, -1); return { from: y.from, to, label: `السنة المقفلة حتى ${y.cut ? y.start : to}` }; }
     case 'custom': return { from: custom.from || undefined, to: custom.to || undefined, label: `من ${custom.from || '…'} إلى ${custom.to || '…'}` };
     default: return { from: undefined, to: undefined, label: 'كل الفترات' };
   }
@@ -4450,6 +4465,7 @@ const { openDocForm } = __req("app/docforms.js");
 const { docRow, docsSorted, acctName } = __req("app/scr_docs.js");
 const R = __req("js/core/reports.js");
 const { monthOf, monthRange, addDays } = __req("js/core/util.js");
+const { bookDate } = __req("js/core/store.js");
 const { audit } = __req("js/core/audit.js");
 const { verifyBackup } = __req("js/core/backup.js");
 const { kvSet, kvGet, kvDel, kvKeys } = __req("app/db.js");
@@ -4574,11 +4590,12 @@ function yearView() {
   const r = (l, v) => h('div.row', h('span.mut', l), h('b', v));
   const first = Object.values(s.docs).map((d) => d.date).sort()[0];
   const start = ui.yearStart && ui.yearStart <= today() ? ui.yearStart : today();
-  const can = Object.values(s.docs).some((d) => d.date < start && d.date >= cur);
-  const y = can ? R.yearSummary(s, cur || first, addDays(start, -1)) : null;
+  const end = start === today() ? start : addDays(start, -1);
+  const can = start > cur && Object.values(s.docs).some((d) => bookDate(s, d) >= cur && (start === today() ? d.date <= start : d.date < start));
+  const y = can ? R.yearSummary(s, cur || first, end) : null;
   const pend = pending().count;
   const close = async () => {
-    const yes = await confirmBox(`ستُقفل كل العمليات قبل ${start}، ويصبح المخزون والصناديق والديون أرصدة أول المدة. لا يُحذف شيء، ويمكنك فتح السنة لاحقاً من هذه الشاشة.`, { ok: 'أقفل وابدأ سنة جديدة' });
+    const yes = await confirmBox(`ستُقفل كل العمليات ${start === today() ? 'المسجلة حتى الآن' : 'قبل ' + start}، ويصبح المخزون والصناديق والديون أرصدة أول المدة. لا يُحذف شيء، ويمكنك فتح السنة لاحقاً من هذه الشاشة.`, { ok: 'أقفل وابدأ سنة جديدة' });
     if (!yes) return;
     await kvSet('pre-' + stamp(), { rev: app.rev, savedAt: new Date().toISOString(), state: app.books.s });
     act((b) => b.closeYear({ start }, uid()), { success: 'أُقفلت السنة وبدأت سنة جديدة' });
@@ -4591,7 +4608,7 @@ function yearView() {
     h('div.card.gold', h('h3', 'إقفال وبدء سنة جديدة'),
       field('أول يوم في السنة الجديدة', h('input.inp', { type: 'date', value: start, max: today(), onchange: (e) => { ui.yearStart = e.target.value; render(); } })),
       y ? h('div',
-        h('p.hint', `السنة التي ستُقفل: ${iso(cur || first)} إلى ${iso(addDays(start, -1))}`),
+        h('p.hint', `السنة التي ستُقفل: ${iso(cur || first)} إلى ${iso(end)}${start === today() ? '، وتشمل عمليات اليوم حتى هذه اللحظة' : ''}`),
         r('صافي المبيعات', m(y.sales)), r('إيراد الصيانة', m(y.repairs)), r('صافي الربح', money(y.netProfit)), r('المسحوبات الشخصية', m(y.drawings)),
         h('h3', { style: { marginTop: '14px' } }, 'أرصدة أول المدة'),
         r('المخزون', h('span', m(y.stockValue), ` (${y.stockQty} قطعة)`)), r('الصناديق', m(y.funds)), r('المدينون', m(y.owedToMe)), r('الدائنون', m(y.owedByMe)), r('رأس المال (حقوق الملكية)', m(y.equity)),
@@ -4599,7 +4616,7 @@ function yearView() {
         h('button.btn.primary.block', { style: { marginTop: '12px' }, onclick: close }, 'إقفال السنة'))
         : h('p.hint', 'لا توجد عمليات قبل هذا اليوم لإقفالها.')),
     s.fiscalYears.length ? h('div.sec', h('b', 'سنوات مقفلة')) : null,
-    ...s.fiscalYears.map((f) => { const to = addDays(f.start, -1); const q = R.yearSummary(s, f.from, to); return h('div.card', h('h3', `${iso(f.from)} إلى ${iso(to)}`), r('صافي المبيعات', m(q.sales)), r('إيراد الصيانة', m(q.repairs)), r('صافي الربح', money(q.netProfit)), r('حقوق الملكية في نهايتها', m(q.equity))); }).reverse(),
+    ...s.fiscalYears.map((f) => { const to = addDays(f.start, -1); const q = R.yearSummary(s, f.from, to); return h('div.card', h('h3', `${iso(f.from)} إلى ${iso(f.cut ? f.start : to)}`), r('صافي المبيعات', m(q.sales)), r('إيراد الصيانة', m(q.repairs)), r('صافي الربح', money(q.netProfit)), r('حقوق الملكية في نهايتها', m(q.equity))); }).reverse(),
     s.fiscalYears.length ? h('button.btn.ghost.block', { onclick: reopen }, 'فتح آخر سنة مقفلة') : null);
 }
 route('year', { title: () => 'إقفال السنة', view: yearView });
