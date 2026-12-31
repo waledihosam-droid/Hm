@@ -1703,9 +1703,10 @@ class Books {
       if (!fault) fail('BAD_NAME', 'نوع العطل مطلوب');
       const fee = posInt(i.fee, 'مبلغ الصيانة');
       const date = i.date || this._today();
-      const job = this.createRepair({ customerName: 'زبون', device: '—', fault, fee, date, parts: (i.parts || []).map((x) => ({ productId: this._product(x.productId).id, qty: x.qty })), techId: i.techThird ? this._technician(opKey) : null }, opKey + ':job').item;
+      const party = i.partyId ? this._party(i.partyId, 'customer') : null; // دين: يُسجَّل المبلغ كله على العميل
+      const job = this.createRepair({ customerName: party ? party.name : 'زبون', partyId: party ? party.id : null, device: '—', fault, fee, date, parts: (i.parts || []).map((x) => ({ productId: this._product(x.productId).id, qty: x.qty })), techId: i.techThird ? this._technician(opKey) : null }, opKey + ':job').item;
       this._set(job, 'quick', true);
-      return this.deliverRepair({ repairId: job.id, fee, date, techThird: !!i.techThird, payments: [{ accountId: i.accountId, amount: fee }] }, opKey);
+      return this.deliverRepair({ repairId: job.id, fee, date, techThird: !!i.techThird, payments: party ? [] : [{ accountId: i.accountId, amount: fee }] }, opKey);
     });
   }
 
@@ -3002,6 +3003,8 @@ function openForm({ title, fields, initial = {}, submit, onDone, success, submit
   function refresh() {
     for (const f of fields) if (f.show) parts[f.key].wrap.style.display = f.show(vals) ? '' : 'none';
     if (live) live.replaceChildren(...[].concat(live.fn ? live.fn(vals) : []));
+    const old = root.querySelector('.form-err'); // رسالة الخطأ السابقة تختفي عند أي تعديل
+    if (old) old.textContent = '';
   }
 
   let live = null;
@@ -3807,6 +3810,7 @@ function otherBody(d) {
     add('مبلغ الصيانة', money(d.fee, { plain: true }));
     const pf = (d.input.payments || [])[0];
     if (pf) add('دخل في', acctName(pf.accountId));
+    if (d.credit) add('الدفع', d.credit - d.settled > 0 ? h('span', 'دين، المتبقي ', money(d.credit - d.settled, { plain: true })) : 'دين تم سداده');
     if (!d.parts.length) add('القطعة', 'بدون قطعة');
     d.parts.forEach((x) => add('القطعة', `${x.name} × ${x.qty}`));
     if (d.partsCost) add('تكلفة القطعة', money(d.partsCost, { plain: true }));
@@ -5066,7 +5070,7 @@ const { route, go, app, S, today, ui, render, defaultFund, periods, periodOf, in
 const { openForm, softMoney, softInt } = __req("app/forms.js");
 const { openDocForm } = __req("app/docforms.js");
 const { techThird } = __req("js/core/engine.js");
-const { docsSorted } = __req("app/scr_docs.js");
+const { docsSorted, docStatus, partyName } = __req("app/scr_docs.js");
 const { groupStock } = __req("app/scr_inventory.js");
 const { repairReport, productView, employeeStatement } = __req("js/core/reports.js");
 const { productGroup } = __req("js/core/store.js");
@@ -5101,10 +5105,12 @@ function quickRepairForm({ note, ...initial } = {}) {
       { key: 'partId', label: 'القطعة (من مخزون الصيانة)', type: 'product', req: true, filter: isPart, categoryId: 'C-parts', showCost: true, show: (v) => v.withPart === 'yes' },
       { key: 'partQty', label: 'عدد القطع', type: 'int', req: true, show: (v) => v.withPart === 'yes' },
       { key: 'tech', label: 'حصة الفني', type: 'choice', options: [{ v: 'yes', l: 'ثلث الربح' }, { v: 'no', l: 'بدون' }] },
-      { key: 'accountId', label: 'دخل المبلغ في', type: 'fund', def: defaultFund },
+      { key: 'pay', label: 'الدفع', type: 'choice', options: [{ v: 'paid', l: 'نقدي' }, { v: 'debt', l: 'دين' }] },
+      { key: 'accountId', label: 'دخل المبلغ في', type: 'fund', def: defaultFund, show: (v) => v.pay === 'paid' },
+      { key: 'partyId', label: 'المدين (العميل)', type: 'party', role: 'customer', req: true, show: (v) => v.pay === 'debt' },
     ],
-    initial: { withPart: 'no', partQty: '1', tech: 'yes', ...initial },
-    submit: (i, k) => app.books.quickRepair({ fault: i.fault, fee: i.fee, techThird: i.tech === 'yes', accountId: i.accountId, date: today(), parts: i.withPart === 'yes' ? [{ productId: i.partId, qty: i.partQty }] : [] }, k),
+    initial: { withPart: 'no', partQty: '1', tech: 'yes', pay: 'paid', ...initial },
+    submit: (i, k) => app.books.quickRepair({ fault: i.fault, fee: i.fee, techThird: i.tech === 'yes', ...(i.pay === 'debt' ? { partyId: i.partyId } : { accountId: i.accountId }), date: today(), parts: i.withPart === 'yes' ? [{ productId: i.partId, qty: i.partQty }] : [] }, k),
     success: 'تم تسجيل الصيانة',
   });
 }
@@ -5127,8 +5133,8 @@ function jobsView() {
   const m = repairReport(S(), r);
   const docs = docsSorted((d) => d.kind === 'repair_delivery' && inPeriod(d, r));
   const row = (d) => h('button.item' + (d.status === 'void' ? '.void' : ''), { onclick: () => go('doc', { id: d.id }) },
-    h('div.item-main', h('b', (S().repairs[d.repairId] || {}).fault || 'صيانة'), h('small', `${d.date} • ${d.parts.length ? d.parts.map((p) => `${p.name} × ${p.qty}`).join('، ') : 'بدون قطعة'}`)),
-    h('div.item-side', money(d.fee, { plain: true }), d.status === 'void' ? h('span.badge.bad', 'ملغاة') : d.commission ? h('small', 'الفني ', money(d.commission, { plain: true })) : d.partsCost ? h('small', 'ربح ', money(d.profit, { plain: true })) : null));
+    h('div.item-main', h('b', (S().repairs[d.repairId] || {}).fault || 'صيانة'), h('small', `${d.date} • ${d.partyId ? partyName(d.partyId) + ' • ' : ''}${d.parts.length ? d.parts.map((p) => `${p.name} × ${p.qty}`).join('، ') : 'بدون قطعة'}`)),
+    h('div.item-side', money(d.fee, { plain: true }), docStatus(d) ? docStatus(d) : d.commission ? h('small', 'الفني ', money(d.commission, { plain: true })) : d.partsCost ? h('small', 'ربح ', money(d.profit, { plain: true })) : null));
   const kpi = (k, v) => h('div.kpi', h('div.k', k), h('div.v', v));
   return h('div',
     h('div.chips', periods().map(([id, l]) => h('button.chip', { class: f === id ? 'on' : '', onclick: () => { ui.repFilter = id; render(); } }, l))),
@@ -5335,11 +5341,14 @@ function parseVoice(text, { products = [], parties = [], isPart = () => false } 
       toks[iWith].used = true; mark(toks, W('مع قطعة'));
     }
     const { price } = numbers(toks, false);
-    mark(toks, [...CUR, ...W('ب بسعر بمبلغ مبلغ سعر بدون بلا قطعة حصة فني الفني جديدة')]);
+    const debt = has(toks, DEBT);
+    let party = {};
+    if (debt) { mark(toks, [...DEBT, ...W('على ل من')]); party = who(custs); if (!party.partyId) out.notes.push('اختر الزبون'); }
+    mark(toks, [...CUR, ...W('نقدي نقدا نقد كاش مدفوع ب بسعر بمبلغ مبلغ سعر بدون بلا قطعة حصة فني الفني جديدة')]);
     // العطل بكلماته الأصلية كما قيلت
     const left = toks.filter((t) => !t.used && t.n === undefined).map((t) => t.w);
     const fault = heard.split(/\s+/).filter((w) => { const i = left.indexOf(norm(w)); if (i >= 0) left.splice(i, 1); return i >= 0; }).join(' ');
-    return { ...out, kind: 'repair', fault: fault || undefined, fee: ag(price), tech: noTech ? 'no' : 'yes' };
+    return { ...out, kind: 'repair', fault: fault || undefined, fee: ag(price), tech: noTech ? 'no' : 'yes', pay: debt ? 'debt' : 'paid', partyId: party.partyId };
   }
   const isBuy = has(toks, BUY); const isSale = has(toks, SALE);
   if (isBuy || isSale) {
@@ -5425,7 +5434,7 @@ function run(text) {
       }
       break;
     case 'return': salesReturn(r.query); break;
-    case 'repair': quickRepairForm({ note, fault: r.fault, fee: r.fee, tech: r.tech, ...(r.withPart ? { withPart: 'yes', partId: r.partId } : {}) }); break;
+    case 'repair': quickRepairForm({ note, fault: r.fault, fee: r.fee, tech: r.tech, pay: r.pay, partyId: r.partyId, ...(r.withPart ? { withPart: 'yes', partId: r.partId } : {}) }); break;
     case 'receipt': case 'disbursement': openDocForm(r.kind, { note, initial: { partyId: r.partyId, amount: r.amount } }); break;
     default: openDocForm('expense', { note, initial: { expenseAcct: r.expenseAcct, amount: r.amount, memo: r.memo } });
   }
